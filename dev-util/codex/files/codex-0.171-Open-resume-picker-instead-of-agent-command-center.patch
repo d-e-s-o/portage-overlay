@@ -1,0 +1,323 @@
+From 4c0130d81e72f1283b9f5bb1ffb324d9b2b54062 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Wed, 18 Nov 2026 08:04:24 -0800
+Subject: [PATCH] Open resume picker instead of agent command center
+
+The agent command center, while decent in spirit, does not show archived
+threads, which makes it borderline unusable for our workflow. codex
+resume --all --include-non-interactive, on the other hand, seems much
+more suited to our needs.
+Invoke it instead of the command center on the various paths we care
+about.
+---
+ codex-rs/tui/src/app.rs                       |  4 +++
+ .../app/agents_overview_discovery_tests.rs    |  6 +++-
+ codex-rs/tui/src/app/event_dispatch.rs        |  5 +++
+ codex-rs/tui/src/app/input.rs                 |  3 +-
+ codex-rs/tui/src/app/session_picker.rs        | 31 ++++++++++++++++--
+ codex-rs/tui/src/app/startup.rs               | 32 ++++++++++++++++---
+ codex-rs/tui/src/app/test_support.rs          |  1 +
+ codex-rs/tui/src/app/tests.rs                 |  2 ++
+ .../app/tests/session_lifecycle_requests.rs   |  6 +++-
+ codex-rs/tui/src/lib.rs                       |  5 ++-
+ 10 files changed, 84 insertions(+), 11 deletions(-)
+
+diff --git a/tui/src/app.rs b/tui/src/app.rs
+index a83022..e274a4 100644
+--- a/tui/src/app.rs
++++ b/tui/src/app.rs
+@@ -713,6 +713,10 @@ pub(crate) struct App {
+     pending_server_version_notice: Option<crate::status::remote_connection::ServerVersionNotice>,
+     /// Opens the session picker after event dispatch returns, with a fresh stack.
+     pending_open_resume_picker: bool,
++    /// Opens the unfiltered picker (all cwds plus non-interactive sources)
++    /// with `pending_open_resume_picker`, like `codex resume --all
++    /// --include-non-interactive`.
++    pending_open_resume_picker_show_all: bool,
+     /// Runs a requested /cd after event dispatch returns, with a fresh stack.
+     pending_working_directory_change: Option<working_directory::PendingWorkingDirectoryChange>,
+     /// Starts worktree setup after the event handler returns, with a fresh stack.
+diff --git a/tui/src/app/agents_overview_discovery_tests.rs b/tui/src/app/agents_overview_discovery_tests.rs
+index f1c41f..798a6c 100644
+--- a/tui/src/app/agents_overview_discovery_tests.rs
++++ b/tui/src/app/agents_overview_discovery_tests.rs
+@@ -205,7 +205,11 @@ async fn resume_picker_cancels_a_held_cloud_show_more_page() -> Result<()> {
+     let mut tui = crate::tui::test_support::make_test_tui()?;
+     tui.set_alt_screen_enabled(/*enabled*/ false);
+     tui.pause_events();
+-    let mut picker = Box::pin(app.open_resume_picker_for_backends(&mut tui, &mut backends));
++    let mut picker = Box::pin(app.open_resume_picker_for_backends(
++        &mut tui,
++        &mut backends,
++        /*show_all*/ false,
++    ));
+     let list = tokio::time::timeout(Duration::from_secs(/*secs*/ 10), async {
+         tokio::select! {
+             result = &mut picker => panic!("picker exited before listing Cloud tasks: {result:?}"),
+diff --git a/tui/src/app/event_dispatch.rs b/tui/src/app/event_dispatch.rs
+index d63fff..bb533e 100644
+--- a/tui/src/app/event_dispatch.rs
++++ b/tui/src/app/event_dispatch.rs
+@@ -628,6 +628,7 @@ pub(crate) async fn handle_event(
+             }
+             AppEvent::OpenResumePicker => {
+                 self.pending_open_resume_picker = true;
++                self.pending_open_resume_picker_show_all = false;
+             }
+             AppEvent::OpenExternalAgentConfigMigration => {
+                 let cwd = if self.chat_widget.thread_id().is_some()
+@@ -4603,6 +4604,8 @@ pub(super) async fn archive_current_thread(
+             .pending_archives
+             .insert(thread_id, outcome_rx);
+         self.open_agents_overview(app_server);
++        self.pending_open_resume_picker = true;
++        self.pending_open_resume_picker_show_all = true;
+         Ok(AppRunControl::Continue)
+     }
+ 
+@@ -4654,6 +4657,8 @@ pub(super) async fn delete_current_thread(
+                     .await;
+                 self.reset_after_leaving_thread(tui).await;
+                 self.open_agents_overview(app_server);
++                self.pending_open_resume_picker = true;
++                self.pending_open_resume_picker_show_all = true;
+                 AppRunControl::Continue
+             }
+             Err(err) => {
+diff --git a/tui/src/app/input.rs b/tui/src/app/input.rs
+index 83ab21..1087b8 100644
+--- a/tui/src/app/input.rs
++++ b/tui/src/app/input.rs
+@@ -500,7 +500,8 @@ pub(super) async fn handle_key_event(
+         {
+             let modifiers = key_event.modifiers;
+             if key_event.code == KeyCode::Esc && modifiers == KeyModifiers::NONE {
+-                self.open_agents_overview(app_server);
++                self.pending_open_resume_picker = true;
++                self.pending_open_resume_picker_show_all = true;
+                 return;
+             }
+             let quit = match key_event.code {
+diff --git a/tui/src/app/session_picker.rs b/tui/src/app/session_picker.rs
+index 8e20a6..00ecdf 100644
+--- a/tui/src/app/session_picker.rs
++++ b/tui/src/app/session_picker.rs
+@@ -39,6 +39,7 @@ pub(super) async fn open_resume_picker_for_backends(
+         &mut self,
+         tui: &mut tui::Tui,
+         backends: &mut super::backend_sessions::BackendSessions,
++        show_all: bool,
+     ) -> Result<AppRunControl> {
+         let displayed_session = backends.displayed;
+         let displayed_owner = backends.displayed_owner();
+@@ -62,8 +63,8 @@ pub(super) async fn open_resume_picker_for_backends(
+                 tui,
+                 &self.config,
+                 &self.local_settings,
+-                /*show_all*/ false,
+-                /*include_non_interactive*/ false,
++                show_all,
++                /*include_non_interactive*/ show_all,
+                 crate::resume_picker::ResumePickerAppServers::new(
+                     backends.picker_views(),
+                     displayed_owner,
+@@ -126,8 +127,32 @@ pub(super) async fn apply_resume_picker_selection(
+             | SessionSelection::AgentsOverview => {
+                 self.refresh_in_memory_config_from_disk_best_effort("closing the session picker")
+                     .await;
++                if self.current_displayed_thread_id().is_none()
++                    && !self.pending_startup_thread_start
++                {
++                    // The previous thread was archived or deleted, so the
++                    // command-center backdrop is nowhere to return to.
++                    if matches!(selection, SessionSelection::Exit) {
++                        return Ok(AppRunControl::Exit(ExitReason::UserRequested));
++                    }
++                    let control = self
++                        .new_agents_overview_session(tui, app_server, /*cwd*/ None)
++                        .await?;
++                    if self.current_displayed_thread_id().is_none() {
++                        self.pending_open_resume_picker = true;
++                        self.pending_open_resume_picker_show_all = true;
++                    }
++                    return Ok(control);
++                }
++            }
++            SessionSelection::Fork(_) => {
++                if self.current_displayed_thread_id().is_none()
++                    && !self.pending_startup_thread_start
++                {
++                    self.pending_open_resume_picker = true;
++                    self.pending_open_resume_picker_show_all = true;
++                }
+             }
+-            SessionSelection::Fork(_) => {}
+         }
+ 
+         self.chat_widget.maybe_send_next_queued_input();
+diff --git a/tui/src/app/startup.rs b/tui/src/app/startup.rs
+index a5664d..1eae59 100644
+--- a/tui/src/app/startup.rs
++++ b/tui/src/app/startup.rs
+@@ -272,6 +272,7 @@ pub async fn run(
+         initial_prompt: Option<String>,
+         initial_images: Vec<PathBuf>,
+         session_selection: SessionSelection,
++        mut open_resume_picker_on_start: bool,
+         feedback: codex_feedback::CodexFeedback,
+         is_first_run: bool,
+         should_prompt_windows_sandbox_nux_at_startup: bool,
+@@ -609,11 +610,11 @@ macro_rules! startup_try {
+                 &initial_images,
+             );
+         let thread_and_widget_started_at = Instant::now();
+-        let pending_startup_thread_start = matches!(
++        let mut pending_startup_thread_start = matches!(
+             &session_selection,
+             SessionSelection::StartFresh | SessionSelection::Exit
+         );
+-        let mut start_in_agents_overview =
++        let start_in_agents_overview =
+             matches!(&session_selection, SessionSelection::AgentsOverview);
+         let mut read_only_thread = false;
+         let mut provider_error = None;
+@@ -955,7 +956,17 @@ macro_rules! startup_try {
+             && !pending_startup_thread_start
+             && !start_in_agents_overview;
+         if startup_session_cancelled {
+-            start_in_agents_overview = true;
++            open_resume_picker_on_start = true;
++            pending_startup_thread_start = true;
++            chat_widget.set_queue_submissions_until_session_configured(/*queue*/ true);
++            spawn_startup_thread_start(
++                &app_server,
++                local_settings.clone(),
++                config.clone(),
++                launch_choices.clone(),
++                app_event_tx.clone(),
++                managed_worktree.clone(),
++            );
+         }
+         chat_widget.note_rendered_width(tui.terminal.last_known_screen_size.width);
+         if pending_startup_thread_start && !start_in_agents_overview {
+@@ -1144,6 +1155,7 @@ macro_rules! startup_try {
+                 None
+             },
+             pending_open_resume_picker: false,
++            pending_open_resume_picker_show_all: false,
+             pending_working_directory_change: None,
+             pending_start_managed_worktree: None,
+             pending_managed_worktree_creation: false,
+@@ -1198,6 +1210,10 @@ macro_rules! startup_try {
+         } else {
+             app.refresh_agents_overview_threads(&app_server);
+         }
++        if open_resume_picker_on_start {
++            app.pending_open_resume_picker = true;
++            app.pending_open_resume_picker_show_all = true;
++        }
+         if let Some(entry) = startup_hooks_browser {
+             app.chat_widget.open_hooks_browser(entry);
+         }
+@@ -1444,7 +1460,15 @@ macro_rules! startup_try {
+                 if app.pending_open_resume_picker && app.agents_overview.pending_archives.is_empty()
+                 {
+                     app.pending_open_resume_picker = false;
+-                    match Box::pin(app.open_resume_picker_for_backends(tui, &mut backends)).await {
++                    let show_all = app.pending_open_resume_picker_show_all;
++                    app.pending_open_resume_picker_show_all = false;
++                    match Box::pin(app.open_resume_picker_for_backends(
++                        tui,
++                        &mut backends,
++                        show_all,
++                    ))
++                    .await
++                    {
+                         Ok(AppRunControl::Continue) => {}
+                         Ok(AppRunControl::Exit(reason)) => break Ok(reason),
+                         Err(err) if app.recover_transport_error(&err) => {}
+diff --git a/tui/src/app/test_support.rs b/tui/src/app/test_support.rs
+index d38006..8e3705 100644
+--- a/tui/src/app/test_support.rs
++++ b/tui/src/app/test_support.rs
+@@ -155,6 +155,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
+         pending_startup_thread_start: false,
+         pending_server_version_notice: None,
+         pending_open_resume_picker: false,
++        pending_open_resume_picker_show_all: false,
+         pending_working_directory_change: None,
+         pending_start_managed_worktree: None,
+         pending_managed_worktree_creation: false,
+diff --git a/tui/src/app/tests.rs b/tui/src/app/tests.rs
+index 7cb597..bbdbf2 100644
+--- a/tui/src/app/tests.rs
++++ b/tui/src/app/tests.rs
+@@ -9292,6 +9292,7 @@ async fn make_test_app() -> Box<App> {
+         pending_startup_thread_start: false,
+         pending_server_version_notice: None,
+         pending_open_resume_picker: false,
++        pending_open_resume_picker_show_all: false,
+         pending_managed_worktree_creation: false,
+         pending_working_directory_change: None,
+         pending_start_managed_worktree: None,
+@@ -9439,6 +9440,7 @@ pub(super) async fn make_test_app_with_channels() -> (
+             pending_startup_thread_start: false,
+             pending_server_version_notice: None,
+             pending_open_resume_picker: false,
++            pending_open_resume_picker_show_all: false,
+             pending_managed_worktree_creation: false,
+             pending_working_directory_change: None,
+             pending_start_managed_worktree: None,
+diff --git a/tui/src/app/tests/session_lifecycle_requests.rs b/tui/src/app/tests/session_lifecycle_requests.rs
+index cecfe9..3d1009 100644
+--- a/tui/src/app/tests/session_lifecycle_requests.rs
++++ b/tui/src/app/tests/session_lifecycle_requests.rs
+@@ -2145,7 +2145,11 @@ async fn in_app_remote_resume_picker_lists_all_providers_after_provider_switch()
+     let mut tui = crate::tui::test_support::make_test_tui()?;
+     tui.set_alt_screen_enabled(/*enabled*/ false);
+     tui.pause_events();
+-    let mut picker = Box::pin(app.open_resume_picker_for_backends(&mut tui, &mut backends));
++    let mut picker = Box::pin(app.open_resume_picker_for_backends(
++        &mut tui,
++        &mut backends,
++        /*show_all*/ false,
++    ));
+     let params = tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 5), async {
+         loop {
+             if let Some(params) = recorded_params(&requests, "thread/list").pop() {
+diff --git a/tui/src/lib.rs b/tui/src/lib.rs
+index 48edcd..5ec356 100644
+--- a/tui/src/lib.rs
++++ b/tui/src/lib.rs
+@@ -1967,6 +1967,7 @@ impl FnOnce(&'static str) -> terminal_size_telemetry::LaunchTags,
+         }
+     }
+ 
++    let mut open_resume_picker_on_start = false;
+     // The shared overview does not open a workspace; session selection checks trust when needed.
+     if !matches!(
+         session_selection,
+@@ -2062,10 +2063,11 @@ impl FnOnce(&'static str) -> terminal_size_telemetry::LaunchTags,
+                 )
+                 .await;
+             }
+-            session_selection = resume_picker::SessionSelection::AgentsOverview;
++            session_selection = resume_picker::SessionSelection::StartFresh;
+             cli.prompt = None;
+             cli.images.clear();
+             startup_draft.update_session_selection(&mut tui, &session_selection)?;
++            open_resume_picker_on_start = true;
+         }
+     }
+     if uses_embedded_network_policy {
+@@ -2307,6 +2309,7 @@ impl FnOnce(&'static str) -> terminal_size_telemetry::LaunchTags,
+         prompt,
+         images,
+         session_selection,
++        open_resume_picker_on_start,
+         feedback,
+         is_first_run,
+         should_prompt_windows_sandbox_nux_at_startup,
+-- 
+2.56.1
+

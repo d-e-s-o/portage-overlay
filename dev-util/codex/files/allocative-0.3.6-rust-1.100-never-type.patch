@@ -1,0 +1,28 @@
+In Rust 1.100 the never type `!` was stabilized and `Infallible` became an
+alias of `!`.  The explicit `impl Allocative for !` therefore overlaps with
+`impl Allocative for Infallible` above it, and rustc rejects the crate with
+E0119:
+
+    error[E0119]: conflicting implementations of trait `Allocative` for type `!`
+
+The impl is gated behind cfg(rust_nightly), but build.rs turns that on for
+any toolchain reporting "nightly" (or "dev") in --version, which includes
+Gentoo's.  Gate the redundant impl out with cfg(any()) instead.  The
+Infallible impl already covers `!`, so downstream `Allocative` bounds on
+the never type keep working.
+
+--- a/src/impls/std/unsorted.rs
++++ b/src/impls/std/unsorted.rs
+@@ -210,9 +210,11 @@ impl Allocative for Infallible {
+     }
+ }
+ 
+-#[cfg(rust_nightly)]
++// `Infallible` is an alias of `!` since Rust 1.100, so the impl above
++// already covers the never type; keeping this one triggers E0119.
++#[cfg(any())]
+ impl Allocative for ! {
+     fn visit<'a, 'b: 'a>(&self, _visitor: &'a mut Visitor<'b>) {
+         match *self {}
+     }
+ }
