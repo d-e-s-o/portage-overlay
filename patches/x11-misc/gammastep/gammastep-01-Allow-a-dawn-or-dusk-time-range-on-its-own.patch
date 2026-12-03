@@ -1,0 +1,236 @@
+From f8160f9c14c761635974ef7ba450aff390b81683 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Thu, 3 Dec 2026 09:29:02 -0800
+Subject: [PATCH] Allow a dawn or dusk time range on its own
+
+So far the two time ranges were all or nothing: naming one without the
+other was rejected outright, and naming both handed the day to the clock
+and never mind the sun. Someone happy to let evening follow the sun, but
+unwilling to wait for it in the morning, had no way of saying so at all.
+With this change each transition is decided on its own: a range takes
+precedence over the solar elevations for the transition it covers, and
+the other one goes on doing what it has always done. Which transition is
+in effect follows from the sun's direction, daytime being approached
+while its elevation climbs and nightfall from solar noon on.
+A plain lookup of solar noon would have been the more direct way to make
+that determination, but the table it comes from rounds a time stamp into
+a UTC day, and so mislabels evening as morning for locations west of the
+meridian -- the comparison costs one extra call and does not.
+Note that a lone range still needs a usable location, since half the day
+belongs to the sun. While at it, the period of day is derived from the
+transition progress rather than determined alongside it.
+
+Signed-off-by: Daniel Mueller <deso@posteo.net>
+---
+ src/redshift.c | 152 ++++++++++++++++++++++++-------------------------
+ 1 file changed, 76 insertions(+), 76 deletions(-)
+
+diff --git a/src/redshift.c b/src/redshift.c
+index 76870d..8e43ff 100644
+--- a/src/redshift.c
++++ b/src/redshift.c
+@@ -96,35 +96,6 @@ static const char *period_names[] = {
+ };
+ 
+ 
+-/* Determine which period we are currently in based on time offset. */
+-static period_t
+-get_period_from_time(const transition_scheme_t *transition, int time_offset)
+-{
+-	if (time_offset < transition->dawn.start ||
+-	    time_offset >= transition->dusk.end) {
+-		return PERIOD_NIGHT;
+-	} else if (time_offset >= transition->dawn.end &&
+-		   time_offset < transition->dusk.start) {
+-		return PERIOD_DAYTIME;
+-	} else {
+-		return PERIOD_TRANSITION;
+-	}
+-}
+-
+-/* Determine which period we are currently in based on solar elevation. */
+-static period_t
+-get_period_from_elevation(
+-	const transition_scheme_t *transition, double elevation)
+-{
+-	if (elevation < transition->low) {
+-		return PERIOD_NIGHT;
+-	} else if (elevation < transition->high) {
+-		return PERIOD_TRANSITION;
+-	} else {
+-		return PERIOD_DAYTIME;
+-	}
+-}
+-
+ /* Determine how far through the transition we are based on time offset. */
+ static double
+ get_transition_progress_from_time(
+@@ -146,6 +117,19 @@ get_transition_progress_from_time(
+ 	}
+ }
+ 
++/* Determine which period of day a transition progress belongs to. */
++static period_t
++get_period_from_progress(double progress)
++{
++	if (progress <= 0.0) {
++		return PERIOD_NIGHT;
++	} else if (progress >= 1.0) {
++		return PERIOD_DAYTIME;
++	} else {
++		return PERIOD_TRANSITION;
++	}
++}
++
+ /* Determine how far through the transition we are based on elevation. */
+ static double
+ get_transition_progress_from_elevation(
+@@ -171,6 +155,48 @@ get_seconds_since_midnight(double timestamp)
+ 	return tm.tm_sec + tm.tm_min * 60 + tm.tm_hour * 3600;
+ }
+ 
++/* Determine how far through the transition we are, where 0 is night and 1 is
++   day.
++   A dawn or dusk time range takes precedence over the solar elevations for
++   the transition it covers. While the sun is rising it is the transition to
++   daytime that is in effect, from solar noon on the transition to
++   nighttime. */
++static double
++get_transition_progress(
++	const transition_scheme_t *transition, double timestamp,
++	const location_t *loc)
++{
++	int time_offset = get_seconds_since_midnight(timestamp);
++	double elevation;
++	const time_range_t *range;
++	int rising;
++
++	if (transition->use_time) {
++		return get_transition_progress_from_time(
++			transition, time_offset);
++	}
++
++	elevation = solar_elevation(timestamp, loc->lat, loc->lon);
++	rising = solar_elevation(timestamp + 60.0, loc->lat, loc->lon) >
++		elevation;
++
++	/* A transition without a time range of its own follows the sun. */
++	range = rising ? &transition->dawn : &transition->dusk;
++	if (range->start < 0) {
++		return get_transition_progress_from_elevation(
++			transition, elevation);
++	}
++
++	if (time_offset < range->start) {
++		return rising ? 0.0 : 1.0;
++	} else if (time_offset >= range->end) {
++		return rising ? 1.0 : 0.0;
++	}
++
++	return (rising ? time_offset - range->start :
++		range->end - time_offset) / (double)(range->end - range->start);
++}
++
+ /* Log description of the given period. */
+ static void
+ print_period(period_t period, double transition)
+@@ -627,22 +653,8 @@ run_continual_mode(const location_provider_t *provider,
+ 
+ 		period_t period;
+ 		double transition_prog;
+-		if (scheme->use_time) {
+-			int time_offset = get_seconds_since_midnight(now);
+-
+-			period = get_period_from_time(scheme, time_offset);
+-			transition_prog = get_transition_progress_from_time(
+-				scheme, time_offset);
+-		} else {
+-			/* Current angular elevation of the sun */
+-			double elevation = solar_elevation(
+-				now, loc.lat, loc.lon);
+-
+-			period = get_period_from_elevation(scheme, elevation);
+-			transition_prog =
+-				get_transition_progress_from_elevation(
+-					scheme, elevation);
+-		}
++		transition_prog = get_transition_progress(scheme, now, &loc);
++		period = get_period_from_progress(transition_prog);
+ 
+ 		/* Use transition progress to get target color
+ 		   temperature. */
+@@ -881,26 +893,21 @@ main(int argc, char *argv[])
+ 
+ 	options_set_defaults(&options);
+ 
+-	if (options.scheme.dawn.start >= 0 || options.scheme.dawn.end >= 0 ||
+-	    options.scheme.dusk.start >= 0 || options.scheme.dusk.end >= 0) {
+-		if (options.scheme.dawn.start < 0 ||
+-		    options.scheme.dawn.end < 0 ||
+-		    options.scheme.dusk.start < 0 ||
+-		    options.scheme.dusk.end < 0) {
+-			vlog_err(_("Partial time-configuration unsupported!"));
+-			exit(EXIT_FAILURE);
+-		}
++	/* A dawn or dusk time range overrides the solar elevations for the
++	   transition that it defines. Given alone, the other transition still
++	   follows the sun. */
++	time_range_t *dawn = &options.scheme.dawn;
++	time_range_t *dusk = &options.scheme.dusk;
+ 
+-		if (options.scheme.dawn.start > options.scheme.dawn.end ||
+-		    options.scheme.dawn.end > options.scheme.dusk.start ||
+-		    options.scheme.dusk.start > options.scheme.dusk.end) {
+-			vlog_err(_("Invalid dawn/dusk time configuration!"));
+-			exit(EXIT_FAILURE);
+-		}
+-
+-		options.scheme.use_time = 1;
++	if (dawn->start > dawn->end || dusk->start > dusk->end ||
++	    (dawn->start >= 0 && dusk->start >= 0 &&
++	     dawn->end > dusk->start)) {
++		vlog_err(_("Invalid dawn/dusk time configuration!"));
++		exit(EXIT_FAILURE);
+ 	}
+ 
++	options.scheme.use_time = dawn->start >= 0 && dusk->start >= 0;
++
+ 	/* Initialize location provider if needed. If provider is NULL
+ 	   try all providers until one that works is found. */
+ 	location_state_t *location_state;
+@@ -1103,25 +1110,18 @@ main(int argc, char *argv[])
+ 			exit(EXIT_FAILURE);
+ 		}
+ 
+-		period_t period;
+-		double transition_prog;
+-		if (options.scheme.use_time) {
+-			int time_offset = get_seconds_since_midnight(now);
+-			period = get_period_from_time(scheme, time_offset);
+-			transition_prog = get_transition_progress_from_time(
+-				scheme, time_offset);
+-		} else {
+-			/* Current angular elevation of the sun */
++		/* Current angular elevation of the sun */
++		if (!options.scheme.use_time) {
+ 			double elevation = solar_elevation(
+ 				now, loc.lat, loc.lon);
+ 			vlog_notice("%s: %f", _("Solar elevation"), elevation);
+-
+-			period = get_period_from_elevation(scheme, elevation);
+-			transition_prog =
+-				get_transition_progress_from_elevation(
+-					scheme, elevation);
+ 		}
+ 
++		period_t period;
++		double transition_prog;
++		transition_prog = get_transition_progress(scheme, now, &loc);
++		period = get_period_from_progress(transition_prog);
++
+ 		/* Use transition progress to set color temperature */
+ 		color_setting_t interp;
+ 		interpolate_transition_scheme(
+-- 
+2.56.1
+
