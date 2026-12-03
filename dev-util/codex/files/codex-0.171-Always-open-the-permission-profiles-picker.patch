@@ -1,0 +1,36 @@
+From dc6b7faaf43ee1c9d6c7665dc45006760464b668 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Thu, 3 Dec 2026 09:08:05 -0800
+Subject: [PATCH] Always open the permission profiles picker
+
+So far, the permission mode key bindings opened the profiles picker
+only as long as no permission catalog had been discovered yet. Once
+the catalog was cached, presses cycled through the built-in modes
+instead, which excluded custom permission profiles and made them
+unreachable from the keyboard.
+With this change we open the picker on every press instead, trading
+the quick single-key cycle for consistent access to the full catalog.
+
+Signed-off-by: Daniel Mueller <deso@posteo.net>
+---
+ codex-rs/tui/src/chatwidget/permission_shortcuts.rs | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/tui/src/chatwidget/permission_shortcuts.rs b/tui/src/chatwidget/permission_shortcuts.rs
+index 444a11..74f4b7 100644
+--- a/tui/src/chatwidget/permission_shortcuts.rs
++++ b/tui/src/chatwidget/permission_shortcuts.rs
+@@ -29,6 +29,10 @@ pub(super) fn handle_permission_shortcut(&mut self, key_event: KeyEvent) -> bool
+             return true;
+         };
+ 
++        // Always show the picker so custom profiles stay reachable.
++        self.request_permission_profiles();
++        return true;
++
+         let Some(discovery) = self.permission_discovery.as_ref() else {
+             self.request_permission_profiles();
+             return true;
+-- 
+2.56.1
+
