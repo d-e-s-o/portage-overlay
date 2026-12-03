@@ -391,6 +391,44 @@ _cargo_gen_override_paths_config() {
 	printf "%s\n" "${content[@]}"
 }
 
+# @FUNCTION: _cargo_gen_custom_registry_config
+# @INTERNAL
+# @DESCRIPTION:
+# Generate the cargo config replacing any custom (non-crates-io)
+# registry with the vendored directory of the current build.
+#
+# Vendoring crates that originate from an alternative registry requires
+# cargo to replace that registry's source id with the vendor directory.
+# Without such a replacement, offline resolution of dependencies
+# declared with `registry = "<name>"` in Cargo.toml fails, even though
+# the crates themselves have been vendored.
+#
+# The registries to replace are derived from the
+# `CARGO_REGISTRIES_<name>_INDEX` environment variables that ebuilds
+# already export for `cargo_live_src_unpack` to be able to fetch them.
+_cargo_gen_custom_registry_config() {
+	local var name url
+	local -A defined=()
+	for var in "${!CARGO_REGISTRIES_@}"; do
+		[[ ${var} == *_INDEX ]] || continue
+		url=${!var}
+		[[ -n ${url} ]] || continue
+		# crates-io is replaced unconditionally by cargo_gen_config
+		# already; do not define the same registry twice.
+		case ${url} in
+			https://github.com/rust-lang/crates.io-index|https://index.crates.io|https://index.crates.io/)
+				continue
+			;;
+		esac
+		[[ -n ${defined[${url}]+set} ]] && continue
+		defined["${url}"]=1
+
+		name=${var#CARGO_REGISTRIES_}
+		name=${name%_INDEX}
+		printf '[source.%s]\nregistry = "%s"\nreplace-with = "gentoo"\n\n' "${name}" "${url}"
+	done
+}
+
 # @FUNCTION: cargo_gen_config
 # @DESCRIPTION:
 # Generate the $CARGO_HOME/config.toml necessary to use our local registry and settings.
@@ -434,6 +472,8 @@ cargo_gen_config() {
 		[source.crates-io]
 		replace-with = "gentoo"
 		local-registry = "/nonexistent"
+
+		$(_cargo_gen_custom_registry_config)
 		_EOF_
 	fi
 
