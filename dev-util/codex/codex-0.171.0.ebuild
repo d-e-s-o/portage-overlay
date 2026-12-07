@@ -100,6 +100,7 @@ PATCHES=(
 	"${FILESDIR}"/${PN}-0.171-Don-t-persist-per-project-trust-setting.patch
 	"${FILESDIR}"/${PN}-0.171-Open-resume-picker-instead-of-agent-command-center.patch
 	"${FILESDIR}"/${PN}-0.171-Always-open-the-permission-profiles-picker.patch
+	"${FILESDIR}"/${PN}-0.171-tui-Add-support-for-rewinding-the-last-turn.patch
 )
 
 pkg_pretend() {

@@ -1,0 +1,183 @@
+From c71688ac429adc960642c162160daae901955a75 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Sun, 6 Dec 2026 21:08:04 -0800
+Subject: [PATCH] tui: Add support for rewinding the last turn
+
+Discarding the most recent exchange and editing its prompt already
+works, but only as an escape pair followed by return inside the
+transcript browser. That gesture is easy to miss, and there is no
+typed way to reach the same capability.
+This change adds a '/rewind' command for it. It resolves the latest
+prompt from the transcript and feeds the selection path the escape
+gesture already uses, so both entry points share one revert and its
+guards.
+Note that rewind discards turns without previewing them, hence the
+confirmation prompt. It is also refused while a task is running and
+inside a side conversation.
+
+Signed-off-by: Daniel Mueller <deso@posteo.net>
+---
+ codex-rs/tui/src/app/event_dispatch.rs        |  3 ++
+ codex-rs/tui/src/app_backtrack.rs             | 35 +++++++++++++++++++
+ codex-rs/tui/src/app_event.rs                 |  7 ++++
+ codex-rs/tui/src/chatwidget/slash_dispatch.rs | 30 ++++++++++++++++
+ codex-rs/tui/src/slash_command.rs             |  3 ++
+ 5 files changed, 78 insertions(+)
+
+diff --git a/tui/src/app/event_dispatch.rs b/tui/src/app/event_dispatch.rs
+index d63fff..c4b357 100644
+--- a/tui/src/app/event_dispatch.rs
++++ b/tui/src/app/event_dispatch.rs
+@@ -873,6 +873,9 @@ pub(crate) async fn handle_event(
+                 }
+                 tui.frame_requester().schedule_frame();
+             }
++            AppEvent::RewindLatestPrompt => {
++                self.rewind_latest_prompt();
++            }
+             AppEvent::RevertSessionForPromptEdit {
+                 thread_id,
+                 selected_cell,
+diff --git a/tui/src/app_backtrack.rs b/tui/src/app_backtrack.rs
+index defb36..8b324c 100644
+--- a/tui/src/app_backtrack.rs
++++ b/tui/src/app_backtrack.rs
+@@ -154,6 +154,41 @@ pub(crate) fn handle_backtrack_esc_key(&mut self, tui: &mut tui::Tui) {
+         }
+     }
+ 
++    /// Revert before the most recent prompt without previewing the transcript first.
++    ///
++    /// Unlike the Esc gesture, `/rewind` never opens the browsing overlay, so it
++    /// has to resolve the highlighted prompt itself rather than depend on primed
++    /// backtrack state. We reuse the same selection path so both entry points
++    /// share one revert and one set of guards.
++    pub(crate) fn rewind_latest_prompt(&mut self) {
++        if self.chat_widget.side_conversation_active() {
++            self.reset_backtrack_state();
++            self.chat_widget
++                .add_error_message(SIDE_EDIT_PREVIOUS_UNAVAILABLE_MESSAGE.to_string());
++            return;
++        }
++        if !has_backtrack_target(&self.transcript_cells) {
++            self.reset_backtrack_state();
++            self.chat_widget
++                .add_info_message(NO_PREVIOUS_MESSAGE_TO_EDIT.to_string(), /*hint*/ None);
++            return;
++        }
++
++        self.backtrack.base_id = self.chat_widget.thread_id();
++        // We already know at least one user prompt exists, so this cannot underflow.
++        self.backtrack.nth_user_message = user_count(&self.transcript_cells) - 1;
++
++        // The selection check also rejects a thread that changed underneath us,
++        // which the Esc path can absorb silently but a typed command cannot.
++        let Some(selection) = self.confirm_backtrack_from_main() else {
++            self.chat_widget.add_error_message(
++                "The previous prompt is no longer available to rewind to.".to_string(),
++            );
++            return;
++        };
++        self.apply_backtrack_selection(selection);
++    }
++
+     /// Revert the current thread before the selected prompt.
+     pub(crate) fn apply_backtrack_selection(&mut self, selection: BacktrackSelection) {
+         if self.chat_widget.side_conversation_active() {
+diff --git a/tui/src/app_event.rs b/tui/src/app_event.rs
+index 24592b..8510c2 100644
+--- a/tui/src/app_event.rs
++++ b/tui/src/app_event.rs
+@@ -870,6 +870,13 @@ pub(crate) enum AppEvent {
+         name: Option<String>,
+     },
+ 
++    /// Revert before the most recent prompt, resolving it from the transcript.
++    ///
++    /// This is the `/rewind` request. It stays separate from the revert event so
++    /// the prompt-identity guards on [`AppEvent::RevertSessionForPromptEdit`] keep
++    /// running against a selection the composer could not have forged.
++    RewindLatestPrompt,
++
+     /// Revert before a selected prompt, retaining its identity across queued history pages.
+     RevertSessionForPromptEdit {
+         thread_id: ThreadId,
+diff --git a/tui/src/chatwidget/slash_dispatch.rs b/tui/src/chatwidget/slash_dispatch.rs
+index f985b0..7f730d 100644
+--- a/tui/src/chatwidget/slash_dispatch.rs
++++ b/tui/src/chatwidget/slash_dispatch.rs
+@@ -315,6 +315,35 @@ fn dispatch_command_from_source(
+             SlashCommand::Fork => {
+                 self.show_session_checkout_picker(ManagedWorktreeMode::Fork, /*name*/ None);
+             }
++            SlashCommand::Rewind => {
++                self.bottom_pane.show_selection_view(SelectionViewParams {
++                    title: Some("Rewind to the previous prompt?".to_string()),
++                    subtitle: Some(
++                        "That turn is discarded and its prompt returns to the composer."
++                            .to_string(),
++                    ),
++                    footer_hint: Some(standard_popup_hint_line()),
++                    items: vec![
++                        SelectionItem {
++                            name: "No, keep this conversation".to_string(),
++                            description: Some("Return to the current session".to_string()),
++                            dismiss_on_select: true,
++                            ..Default::default()
++                        },
++                        SelectionItem {
++                            name: "Yes, rewind".to_string(),
++                            description: Some("Discard it and edit the prompt".to_string()),
++                            actions: vec![Box::new(|tx| {
++                                tx.send(AppEvent::RewindLatestPrompt);
++                            })],
++                            dismiss_on_select: true,
++                            ..Default::default()
++                        },
++                    ],
++                    ..SelectionViewParams::confirmation()
++                });
++                self.request_redraw();
++            }
+             SlashCommand::Worktree => {
+                 self.show_managed_worktree_picker();
+             }
+@@ -1372,6 +1401,7 @@ fn queued_command_drain_result(&self, cmd: SlashCommand) -> QueueDrain {
+             | SlashCommand::Clear
+             | SlashCommand::Resume
+             | SlashCommand::Fork
++            | SlashCommand::Rewind
+             | SlashCommand::Init
+             | SlashCommand::Compact
+             | SlashCommand::Review
+diff --git a/tui/src/slash_command.rs b/tui/src/slash_command.rs
+index 443f26..fda369 100644
+--- a/tui/src/slash_command.rs
++++ b/tui/src/slash_command.rs
+@@ -35,6 +35,7 @@ pub enum SlashCommand {
+     Delete,
+     Resume,
+     Fork,
++    Rewind,
+     Worktree,
+     App,
+     Init,
+@@ -107,6 +108,7 @@ pub fn description(self) -> &'static str {
+             SlashCommand::Delete => "permanently delete this session",
+             SlashCommand::Clear => "clear the terminal and start a new chat",
+             SlashCommand::Fork => "fork the current chat",
++            SlashCommand::Rewind => "drop the last turn and reopen its prompt for editing",
+             SlashCommand::Worktree => "start or continue a conversation in a new worktree",
+             SlashCommand::App => "continue this session in the Desktop app",
+             SlashCommand::Quit | SlashCommand::Exit => "exit Codex",
+@@ -258,6 +260,7 @@ pub fn available_during_task(self) -> bool {
+             SlashCommand::New
+             | SlashCommand::Delete
+             | SlashCommand::Fork
++            | SlashCommand::Rewind
+             | SlashCommand::Worktree
+             | SlashCommand::Init
+             | SlashCommand::Compact
+-- 
+2.56.1
+
