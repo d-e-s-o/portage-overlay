@@ -58,8 +58,6 @@ CDEPEND="
 	zstd? ( app-arch/zstd )
 "
 DEPEND="${CDEPEND}
-	dev-lang/tcl:=
-	net-mail/mailbase
 	doc? (
 		dev-libs/libxml2
 		dev-libs/libxslt
