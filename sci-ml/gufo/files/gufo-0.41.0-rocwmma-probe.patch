@@ -1,0 +1,26 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -206,7 +206,6 @@
+   find_package(rocm-core CONFIG QUIET)
+   find_path(HIPCUB_INCLUDE_DIR hipcub/hipcub.hpp REQUIRED)
+   find_path(ROCPRIM_INCLUDE_DIR rocprim/rocprim.hpp REQUIRED)
+-  find_path(ROCWMMA_INCLUDE_DIR rocwmma/rocwmma.hpp REQUIRED)
+   message(STATUS "gufo: HIP target ${CMAKE_HIP_ARCHITECTURES}")
+   if (WIN32)
+     # The AMD driver installs an older amdhip64 into System32 that shadows
+--- a/src/models/deepseek41flash/extension.cmake
++++ b/src/models/deepseek41flash/extension.cmake
+@@ -1,5 +1,13 @@
+ # DeepSeek V4.1 Flash external model extension.
+ 
++# rocWMMA is consumed only by this model's ROCm kernels (kernels/rocm/**), so
++# the header probe lives here rather than in the top-level CMakeLists: builds
++# that do not select the deepseek41flash extension must not require the
++# package to be installed.
++if (ENGINE_ENABLE_HIP)
++  find_path(ROCWMMA_INCLUDE_DIR rocwmma/rocwmma.hpp REQUIRED)
++endif()
++
+ # Host side: artifact probe, chat template, tool syntax and registration.
+ gufo_extension_target(
+   NAME gufo_deepseek41flash
