@@ -1,0 +1,62 @@
+From 192976c24cef04d4040e4cd50346edfbac1032b0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Tue, 8 Dec 2026 15:29:28 -0800
+Subject: [PATCH] tui: Make the process cwd follow --cd and /cd
+
+The working directory so far was application state only. Changing it
+with --cd at start up or /cd at runtime left the process itself where it
+had been started, so external observers reading /proc/<pid>/cwd kept
+seeing the startup location.
+With this change we move the process working directory in step
+whenever the session moves to a new one.
+
+Signed-off-by: Daniel Mueller <deso@posteo.net>
+---
+ codex-rs/tui/src/app/working_directory.rs |  9 +++++++++
+ codex-rs/tui/src/lib.rs                   | 10 ++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/tui/src/app/working_directory.rs b/tui/src/app/working_directory.rs
+index 4c4718e..1b4719 100644
+--- a/tui/src/app/working_directory.rs
++++ b/tui/src/app/working_directory.rs
+@@ -606,6 +606,15 @@ pub(super) async fn attach_working_directory(
+             name_error,
+             selected_profile,
+         } = attach;
++
++        if let Err(error) = std::env::set_current_dir(cwd.as_path()) {
++            tracing::warn!(%error, "failed to follow directory change in the process cwd");
++            self.chat_widget.add_warning_message(format!(
++                "Session moved to {} but the process working directory could not follow: {error}",
++                cwd.display()
++            ));
++        }
++
+         self.local_settings = local_settings;
+         self.refresh_server_version_overview_notice(CODEX_CLI_VERSION);
+         self.config = *config;
+diff --git a/tui/src/lib.rs b/tui/src/lib.rs
+index 412c5f..71ea878 100644
+--- a/tui/src/lib.rs
++++ b/tui/src/lib.rs
+@@ -1924,6 +1924,16 @@ impl FnOnce(&'static str) -> terminal_size_telemetry::LaunchTags,
+     }
+     startup_draft.apply_settings(&local_settings, config.cwd.as_path());
+ 
++    // NB: Everything that still interprets relative paths against the
++    //     invocation cwd has run by this point, so make the process
++    //     itself follow the session cwd (--cd, --worktree, resume
++    //     elsewhere).
++    if !uses_remote_workspace_or_environment(&app_server_target, &environment_manager)
++        && let Err(error) = std::env::set_current_dir(config.cwd.as_path())
++    {
++        tracing::warn!(%error, "failed to follow the session cwd in the process cwd");
++    }
++
+     if config.model_provider_id != startup_model_provider {
+         startup_account = None;
+         if matches!(&app_server_target, AppServerTarget::Embedded) {
+-- 
+2.56.1
+

@@ -1,0 +1,39 @@
+From 46c596a35b73b083db85273af947f086f39df6e6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Tue, 8 Dec 2026 18:51:28 -0800
+Subject: [PATCH] Stop treating forced 'rm' commands as dangerous
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Codex singles treats rm invocations carrying a force option as
+"dangerous" and escalates them to an approval prompt or a rejection
+before execution, no matter what sandbox protection is in place.
+
+This change removes that classification so that rm commands are treated
+like any other command, leaving protection to the regular approval
+policy and the sandbox.
+
+Signed-off-by: Daniel Müller <deso@posteo.net>
+---
+ .../shell-command/src/command_safety/is_dangerous_command.rs  | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/shell-command/src/command_safety/is_dangerous_command.rs b/shell-command/src/command_safety/is_dangerous_command.rs
+index 2440f1..cf8216 100644
+--- a/shell-command/src/command_safety/is_dangerous_command.rs
++++ b/shell-command/src/command_safety/is_dangerous_command.rs
+@@ -139,10 +139,6 @@ fn dangerous_command_match_for_exec(
+         .and_then(|command| executable_name_lookup_key(command, platform));
+ 
+     match cmd0.as_deref() {
+-        Some("rm") if rm_args_include_force_option(&command[1..]) => {
+-            Some(DangerousCommandMatch::ForcedRm)
+-        }
+-
+         // For sudo <cmd>, simply check <cmd>.
+         Some("sudo") => {
+             dangerous_command_match_with_depth(&command[1..], wrapper_depth + 1, platform)
+-- 
+2.56.1
+
