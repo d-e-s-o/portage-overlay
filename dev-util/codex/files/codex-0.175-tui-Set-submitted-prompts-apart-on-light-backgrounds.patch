@@ -1,0 +1,38 @@
+From 2cc774e56cbd8d295ce707b6a2b90fc861b593dc Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Sat, 12 Dec 2026 09:30:49 -0800
+Subject: [PATCH] tui: Set submitted prompts apart on light backgrounds
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+When scrolling back through a session on a light terminal background a
+submitted prompt tints its fill only a hair away from the terminal
+itself, so the messages we authored are easy to lose among the replies.
+
+Raise that fill's blend ratio on light backgrounds so a prompt reads
+as a surface of its own. We keep the change scoped to the prompt itself;
+the composer, selection panels and the file reader hold their original
+shade, as darkening those reads as a smudge rather than an accent.
+
+Signed-off-by: Daniel Müller <deso@posteo.net>
+---
+ codex-rs/tui/src/style.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tui/src/style.rs b/tui/src/style.rs
+index 718812..ab7a6e 100644
+--- a/tui/src/style.rs
++++ b/tui/src/style.rs
+@@ -105,7 +105,7 @@ pub(crate) fn history_prompt_style() -> Style {
+         return history_prompt_fallback(effective_stdout_color_level());
+     };
+     let (foreground, alpha) = if is_light(background) {
+-        ((0, 0, 0), 0.02)
++        ((0, 0, 0), 0.08)
+     } else {
+         ((255, 255, 255), 0.16)
+     };
+-- 
+2.56.1
+

@@ -1,0 +1,192 @@
+From 11c5ce344e20abe521f09e317873cb196d5005c6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Fri, 11 Dec 2026 19:38:51 -0800
+Subject: [PATCH] tui: Add support for deleting a side conversation
+
+Side conversations became persistent threads, but leaving one only
+abandons it: the chat stays in the parent's Side chats list, and the
+only ways to get rid of it are archiving or deleting the entire main
+session. For a chat nobody wants to see again neither is what was
+asked for.
+This change allows '/delete' inside a side conversation. The
+confirmation feeds one dedicated event that has the app-server delete
+the fork outright, retires the local thread state, and hands focus
+back to the parent thread. We keep that event separate from
+DeleteCurrentThread so the main-session teardown, which lands in the
+command center, can never run against a fork.
+Note that a temporary side chat stays off limits. It is an ephemeral
+thread that the app-server never persists and refuses to delete, so we
+decline there before asking for a confirmation we could not honor.
+Closing it discards it anyway.
+
+Signed-off-by: Daniel Mueller <deso@posteo.net>
+---
+ codex-rs/tui/src/app/event_dispatch.rs        |  5 +++
+ codex-rs/tui/src/app/side.rs                  | 40 +++++++++++++++++
+ codex-rs/tui/src/app_event.rs                 |  7 +++
+ codex-rs/tui/src/chatwidget/slash_dispatch.rs | 44 +++++++++++++++++++
+ codex-rs/tui/src/slash_command.rs             |  1 +
+ 5 files changed, 97 insertions(+)
+
+diff --git a/tui/src/app/event_dispatch.rs b/tui/src/app/event_dispatch.rs
+index 49b129..e43899 100644
+--- a/tui/src/app/event_dispatch.rs
++++ b/tui/src/app/event_dispatch.rs
+@@ -822,6 +822,11 @@ async fn dispatch_event(
+                     crate::boxed_future!(sidebar_close::execute(self, tui, app_server, target, sidebar_close::Action::Archive)).await?;
+                 }
+             }
++            AppEvent::DeleteSideThread(target) => {
++                if self.current_displayed_thread_id() == Some(target) {
++                    crate::boxed_future!(self.delete_side_thread(tui, app_server, target)).await?;
++                }
++            }
+             AppEvent::ArchiveFinished { backend_id, thread_id, result } => {
+                 if self.threads.overview.pending_archives.remove(&thread_id).is_some() {
+                     match result {
+diff --git a/tui/src/app/side.rs b/tui/src/app/side.rs
+index 25af9e..9b1c4d 100644
+--- a/tui/src/app/side.rs
++++ b/tui/src/app/side.rs
+@@ -774,6 +774,46 @@ pub(super) async fn discard_side_thread_or_keep_visible(
+         }
+     }
+ 
++    /// Delete a saved side conversation and hand focus back to its parent.
++    ///
++    /// Temporary side chats are ephemeral threads that the app-server refuses
++    /// to delete, so `/delete` declines those before reaching this point. The
++    /// server tears the fork down; only local bookkeeping and the return
++    /// navigation remain.
++    pub(super) async fn delete_side_thread(
++        &mut self,
++        tui: &mut tui::Tui,
++        app_server: &mut AppServerSession,
++        thread_id: ThreadId,
++    ) -> Result<()> {
++        let Some(parent) = self
++            .threads
++            .side_threads
++            .get(&thread_id)
++            .map(|side| side.parent_thread_id)
++        else {
++            return Ok(());
++        };
++        if let Err(err) = app_server.thread_delete(thread_id).await {
++            self.chat_widget.add_error_message(format!(
++                "Failed to delete side conversation {thread_id}: {err:#}"
++            ));
++            return Ok(());
++        }
++        self.track_agents_overview_notification(&ServerNotification::ThreadDeleted(
++            codex_app_server_protocol::ThreadDeletedNotification {
++                thread_id: thread_id.to_string(),
++            },
++        ));
++        self.discard_closed_side_thread(thread_id).await;
++        self.select_agent_thread(tui, app_server, parent).await?;
++        if self.current_displayed_thread_id() == Some(parent) {
++            tui.frame_requester().schedule_frame();
++            self.focus_returned_parent_composer(parent).await?;
++        }
++        Ok(())
++    }
++
+     pub(super) fn side_fork_config(&self) -> Config {
+         let mut fork_config = self.chat_widget.config_ref().clone();
+         let parent_model = self.chat_widget.current_model();
+diff --git a/tui/src/app_event.rs b/tui/src/app_event.rs
+index 922e48..97729e 100644
+--- a/tui/src/app_event.rs
++++ b/tui/src/app_event.rs
+@@ -913,6 +913,13 @@ pub(crate) enum AppEvent {
+     /// Permanently delete the current active main thread and return to the command center.
+     DeleteCurrentThread,
+ 
++    /// Permanently delete the displayed side conversation and return to its parent.
++    ///
++    /// This is the `/delete` request inside a side conversation. It stays
++    /// separate from [`AppEvent::DeleteCurrentThread`] because that one tears
++    /// the main session down and lands in the command center.
++    DeleteSideThread(ThreadId),
++
+     /// Fork the current session into a new thread, optionally assigning it a name.
+     ForkCurrentSession {
+         name: Option<String>,
+diff --git a/tui/src/chatwidget/slash_dispatch.rs b/tui/src/chatwidget/slash_dispatch.rs
+index e6ae60..8a9674 100644
+--- a/tui/src/chatwidget/slash_dispatch.rs
++++ b/tui/src/chatwidget/slash_dispatch.rs
+@@ -37,6 +37,8 @@ struct PreparedSlashCommandArgs {
+ const SIDE_STARTING_CONTEXT_LABEL: &str = "Side starting...";
+ const SIDE_SLASH_COMMAND_UNAVAILABLE_HINT: &str =
+     "Press Ctrl+C to return to the main thread first.";
++const SIDE_DELETE_UNAVAILABLE_MESSAGE: &str =
++    "Temporary side conversations are never saved. Press Ctrl+C to close and discard this one.";
+ const GOAL_USAGE_HINT: &str = "Example: /goal improve benchmark coverage";
+ const RAW_USAGE: &str = "Usage: /raw [on|off]";
+ const USAGE_CHATGPT_LOGIN_REQUIRED: &str = "Sign in with ChatGPT to use /usage.";
+@@ -338,6 +340,48 @@ fn dispatch_command_from_source(
+                 self.show_archive_confirmation(/*side_thread_id*/ None, warning.to_string());
+             }
+             SlashCommand::Delete => {
++                // A temporary side chat is an ephemeral thread, which the
++                // app-server never persists and refuses to delete, so decline
++                // before confirming.
++                if self.active_side_conversation && self.config.ephemeral {
++                    self.add_error_message(SIDE_DELETE_UNAVAILABLE_MESSAGE.to_string());
++                    return;
++                }
++                if self.active_side_conversation {
++                    let Some(thread_id) = self.thread_id else {
++                        return;
++                    };
++                    self.bottom_pane.show_selection_view(SelectionViewParams {
++                        title: Some("Delete this side conversation?".to_string()),
++                        subtitle: Some(
++                            "Removes the chat from the parent's Side chats. Cannot be undone."
++                                .to_string(),
++                        ),
++                        footer_hint: Some(standard_popup_hint_line()),
++                        items: vec![
++                            SelectionItem {
++                                name: "No, keep this conversation".to_string(),
++                                description: Some("Return to the side conversation".to_string()),
++                                dismiss_on_select: true,
++                                ..Default::default()
++                            },
++                            SelectionItem {
++                                name: "Yes, delete and return to the main thread".to_string(),
++                                description: Some(
++                                    "Permanently delete this side conversation now".to_string(),
++                                ),
++                                actions: vec![Box::new(move |tx| {
++                                    tx.send(AppEvent::DeleteSideThread(thread_id));
++                                })],
++                                dismiss_on_select: true,
++                                ..Default::default()
++                            },
++                        ],
++                        ..SelectionViewParams::confirmation()
++                    });
++                    self.request_redraw();
++                    return;
++                }
+                 self.bottom_pane.show_selection_view(SelectionViewParams {
+                     title: Some("Delete this session?".to_string()),
+                     subtitle: Some(
+diff --git a/tui/src/slash_command.rs b/tui/src/slash_command.rs
+index 239a12..4abdb0 100644
+--- a/tui/src/slash_command.rs
++++ b/tui/src/slash_command.rs
+@@ -222,6 +222,7 @@ pub fn available_in_side_conversation(self) -> bool {
+                 | SlashCommand::Usage
+                 | SlashCommand::Ide
+                 | SlashCommand::Rename
++                | SlashCommand::Delete
+         )
+     }
+ 
+-- 
+2.56.1
+
