@@ -1,0 +1,50 @@
+From 7a98b7e99175a8ac06609c96e20ca3cf8c4dae5d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Sun, 20 Dec 2026 17:16:22 -0800
+Subject: [PATCH] Restore pane sizes when closing splits
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+When a pane in the middle of a split is closed, its space is given to
+the next pane instead of the previous one. Consequently, splitting the
+upper pane twice and closing the lower split leaves a 25/75 layout.
+This change restores the previous neighbour preference when removing a
+pane, falling back to the next neighbour when necessary.
+
+Signed-off-by: Daniel Müller <deso@posteo.net>
+---
+ layout.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/layout.c b/layout.c
+index e43d48..f13cea 100644
+--- a/layout.c
++++ b/layout.c
+@@ -695,7 +695,7 @@ layout_destroy_cell(struct window *w, struct layout_cell *lc,
+     struct layout_cell **lcroot)
+ {
+ 	struct layout_cell	*lcother = NULL, *lcparent;
+-	int			 change;
++	int			 change, direction = 0;
+ 
+ 	/* If no parent, this is the last pane in a window. */
+ 	lcparent = lc->parent;
+@@ -712,7 +712,13 @@ layout_destroy_cell(struct window *w, struct layout_cell *lc,
+ 		goto out;
+ 	}
+ 
+-	lcother = layout_cell_get_neighbour(lc);
++	/* Prefer the previous cell when removing a pane. */
++	if (lc == TAILQ_FIRST(&lcparent->cells))
++		direction = 1;
++	lcother = layout_cell_get_neighbour_dir(lc, direction);
++	if (lcother == NULL)
++		lcother = layout_cell_get_neighbour_dir(lc, !direction);
++
+ 	if (lcother != NULL) {
+ 		if (lcparent->type == LAYOUT_LEFTRIGHT)
+ 			change = lc->g.sx + 1;
+-- 
+2.56.1
+
