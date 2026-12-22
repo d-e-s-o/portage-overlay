@@ -1,3 +1,31 @@
+From a38fd993c2fc939d09a9a75aeb13b1e032b4e446 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Fri, 25 Dec 2026 07:26:47 -0800
+Subject: [PATCH] Wait for events instead of polling while idle
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+So far the main loop woke up every 15 ms even when there was nothing to
+do, burning about a percent of a CPU core and checking for directory
+changes and IPC traffic on a timer.
+This change makes the loop block until input arrives, the terminal is
+resized, or a watched directory changes, after a final round of
+bookkeeping. Idle CPU use drops to zero, and inotify still updates the
+displayed directories as soon as anything changes outside.
+
+Signed-off-by: Daniel Müller <deso@posteo.net>
+---
+ src/event_loop.c        | 127 +++++++++++++++++++++++++++++++++++++++-
+ src/utils/fswatch.h     |   5 ++
+ src/utils/fswatch_nix.c |  13 ++++
+ src/utils/fswatch_win.c |   7 +++
+ src/vcache.c            |  15 +++++
+ src/vcache.h            |   5 ++
+ 6 files changed, 170 insertions(+), 2 deletions(-)
+
+diff --git a/src/event_loop.c b/src/event_loop.c
+index a1c87a..cc8e57 100644
 --- a/src/event_loop.c
 +++ b/src/event_loop.c
 @@ -23,6 +23,7 @@
@@ -16,7 +44,7 @@
  static int is_previewed(const char path[]);
  static void process_scheduled_updates(void);
  TSTATIC int process_scheduled_updates_of_view(view_t *view);
-@@ -162,8 +164,20 @@
+@@ -162,8 +164,20 @@ event_loop(const int *quit, int manage_marking)
  			                     /* Lua might not be initialized in tests. */
  			                     && curr_stats.vlua != NULL;
  
@@ -39,7 +67,7 @@
  
  			/* If suggestion delay timed out, reset it and wait the rest of the
  			 * timeout. */
-@@ -513,6 +527,111 @@
+@@ -513,6 +527,115 @@ get_char_async_loop(WINDOW *win, wint_t *c, int timeout, int process_callbacks)
  	return ERR;
  }
  
@@ -104,6 +132,10 @@
 +			return finish_key(result, c);
 +		}
 +
++		/* Reading may refresh the input window and move the hardware cursor.
++		 * Restore it before blocking so it stays on the current UI element. */
++		update_hardware_cursor();
++
 +		struct pollfd fds[3];
 +		nfds_t nfds = 0;
 +
@@ -151,47 +183,11 @@
  /* Checks if preview of specified path is visible.  Returns non-zero if so and
   * zero otherwise. */
  static int
---- a/src/vcache.c
-+++ b/src/vcache.c
-@@ -141,6 +141,21 @@
- }
- 
- int
-+vcache_has_pending_jobs(void)
-+{
-+	size_t i;
-+	for(i = 0U; i < DA_SIZE(cache); ++i)
-+	{
-+		if(cache[i]->job != NULL)
-+		{
-+			return 1;
-+		}
-+	}
-+
-+	return 0;
-+}
-+
-+int
- vcache_check(vcache_is_previewed_cb is_previewed)
- {
- 	int changed = 0;
---- a/src/vcache.h
-+++ b/src/vcache.h
-@@ -67,6 +67,11 @@
- 	size_t vcache_entry_size(void);
- )
- 
-+
-+/* Returns non-zero if there are asynchronous jobs that are still running,
-+ * zero otherwise. */
-+int vcache_has_pending_jobs(void);
-+
- #endif /* VIFM__VCACHE_H__ */
- 
- /* vim: set tabstop=2 softtabstop=2 shiftwidth=2 noexpandtab cinoptions-=(0 : */
+diff --git a/src/utils/fswatch.h b/src/utils/fswatch.h
+index 89944a..a50f42 100644
 --- a/src/utils/fswatch.h
 +++ b/src/utils/fswatch.h
-@@ -45,6 +45,11 @@
+@@ -45,6 +45,11 @@ void fswatch_free(fswatch_t *w);
   * query.  Returns latest state. */
  FSWatchState fswatch_poll(fswatch_t *w);
  
@@ -203,9 +199,11 @@
  #endif /* VIFM__UTILS__FSWATCH_H__ */
  
  /* vim: set tabstop=2 softtabstop=2 shiftwidth=2 noexpandtab cinoptions-=(0 : */
+diff --git a/src/utils/fswatch_nix.c b/src/utils/fswatch_nix.c
+index f6b7d4..13bf9d 100644
 --- a/src/utils/fswatch_nix.c
 +++ b/src/utils/fswatch_nix.c
-@@ -298,6 +298,11 @@
+@@ -298,6 +298,11 @@ update_file_stats(fswatch_t *w, const struct inotify_event *e, time_t now)
  	return 1;
  }
  
@@ -217,7 +215,7 @@
  #else
  
  #include "filemon.h"
-@@ -362,6 +367,14 @@
+@@ -362,6 +367,14 @@ fswatch_poll(fswatch_t *w)
  	return (changed ? FSWS_UPDATED : FSWS_UNCHANGED);
  }
  
@@ -232,9 +230,11 @@
  #endif
  
  /* vim: set tabstop=2 softtabstop=2 shiftwidth=2 noexpandtab cinoptions-=(0 : */
+diff --git a/src/utils/fswatch_win.c b/src/utils/fswatch_win.c
+index cc1cad..d370d6 100644
 --- a/src/utils/fswatch_win.c
 +++ b/src/utils/fswatch_win.c
-@@ -133,5 +133,12 @@
+@@ -134,5 +134,12 @@ get_dir_mtime(const wchar_t dir_path[], FILETIME *ft)
  	return error;
  }
  
@@ -247,3 +247,48 @@
 +
  /* vim: set tabstop=2 softtabstop=2 shiftwidth=2 noexpandtab cinoptions-=(0 : */
  /* vim: set cinoptions+=t0 filetype=c : */
+diff --git a/src/vcache.c b/src/vcache.c
+index f1711f..917cc0 100644
+--- a/src/vcache.c
++++ b/src/vcache.c
+@@ -142,6 +142,21 @@ vcache_entry_size(void)
+ 	return sizeof(vcache_entry_t);
+ }
+ 
++int
++vcache_has_pending_jobs(void)
++{
++	size_t i;
++	for(i = 0U; i < DA_SIZE(cache); ++i)
++	{
++		if(cache[i]->job != NULL)
++		{
++			return 1;
++		}
++	}
++
++	return 0;
++}
++
+ int
+ vcache_check(vcache_is_previewed_cb is_previewed)
+ {
+diff --git a/src/vcache.h b/src/vcache.h
+index 90f48d..1e836a 100644
+--- a/src/vcache.h
++++ b/src/vcache.h
+@@ -67,6 +67,11 @@ TSTATIC_DEFS(
+ 	size_t vcache_entry_size(void);
+ )
+ 
++
++/* Returns non-zero if there are asynchronous jobs that are still running,
++ * zero otherwise. */
++int vcache_has_pending_jobs(void);
++
+ #endif /* VIFM__VCACHE_H__ */
+ 
+ /* vim: set tabstop=2 softtabstop=2 shiftwidth=2 noexpandtab cinoptions-=(0 : */
+-- 
+2.56.1
+
