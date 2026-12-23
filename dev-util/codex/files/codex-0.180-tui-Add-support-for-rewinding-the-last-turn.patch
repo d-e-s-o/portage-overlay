@@ -1,0 +1,678 @@
+From 46d7e46bbeb3845207bb05cbaeaa03e0c86cca17 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Sun, 6 Dec 2026 21:08:04 -0800
+Subject: [PATCH] tui: Add support for rewinding the last turn
+
+Discarding the most recent exchange and editing its prompt already
+works, but only as an escape pair followed by return inside the
+transcript browser. That gesture is easy to miss, and there is no
+typed way to reach the same capability.
+This change adds a '/rewind' command for it. It resolves the latest
+prompt from the transcript and feeds the selection path the escape
+gesture already uses, so both entry points share one revert and its
+guards.
+Note that rewind discards turns without previewing them, hence the
+confirmation prompt. It is also refused while a task is running. It is
+hooked up to non-ephemeral side conversation.
+
+Signed-off-by: Daniel Mueller <deso@posteo.net>
+---
+ codex-rs/tui/src/app/event_dispatch.rs        |  26 +--
+ codex-rs/tui/src/app/side.rs                  |  14 ++
+ codex-rs/tui/src/app_backtrack.rs             | 163 +++++++++++++-----
+ codex-rs/tui/src/app_event.rs                 |   7 +
+ .../app_server_session/side_chat_history.rs   |  62 +++++--
+ codex-rs/tui/src/chatwidget/slash_dispatch.rs |  37 ++++
+ codex-rs/tui/src/slash_command.rs             |   4 +
+ 7 files changed, 243 insertions(+), 70 deletions(-)
+
+diff --git a/tui/src/app/event_dispatch.rs b/tui/src/app/event_dispatch.rs
+index 6b4b88..be9b95 100644
+--- a/tui/src/app/event_dispatch.rs
++++ b/tui/src/app/event_dispatch.rs
+@@ -1078,6 +1078,9 @@ async fn dispatch_event(
+                 }
+                 tui.frame_requester().schedule_frame();
+             }
++            AppEvent::RewindLatestPrompt => {
++                self.rewind_latest_prompt();
++            }
+             AppEvent::RevertSessionForPromptEdit {
+                 thread_id,
+                 selected_cell,
+@@ -1110,7 +1113,7 @@ async fn dispatch_event(
+                     return Ok(AppRunControl::Continue);
+                 };
+                 let nth_user_message = crate::app_backtrack::user_count(&self.transcript_cells[..index]);
+-                let selection: Result<(String, Vec<Turn>)> = async {
++                let selection: Result<(String, usize, Vec<Turn>)> = async {
+                     let channel = self.threads.thread_event_channels.get(&thread_id)
+                         .ok_or_else(|| color_eyre::eyre::eyre!("the selected thread is no longer available"))?;
+                     let (loaded, latest_turn_id) = {
+@@ -1134,16 +1137,17 @@ async fn dispatch_event(
+                     if thread.turns.last().map(|turn| &turn.id) != latest_turn_id.as_ref() {
+                         color_eyre::eyre::bail!("thread history changed; reload the session before editing this prompt");
+                     }
+-                    let before_turn_id = crate::app_backtrack::backtrack_revert_before_turn_id(
+-                        self.chat_widget.mention_projection(),
+-                        &mut thread.turns,
+-                        &loaded,
+-                        nth_user_message,
+-                        &mut prompt,
+-                    )?;
+-                    Ok((before_turn_id, thread.turns))
++                    let (before_turn_id, first_prompt) =
++                        crate::app_backtrack::backtrack_revert_before_turn_id(
++                            self.chat_widget.mention_projection(),
++                            &mut thread.turns,
++                            &loaded,
++                            nth_user_message,
++                            &mut prompt,
++                        )?;
++                    Ok((before_turn_id, first_prompt, thread.turns))
+                 }.await;
+-                let (before_turn_id, mut retained_turns) = match selection {
++                let (before_turn_id, first_prompt, mut retained_turns) = match selection {
+                     Ok(selection) => selection,
+                     Err(err) => {
+                         self.restore_backtrack_prompt_after_revert_error(prompt, err);
+@@ -1227,7 +1231,7 @@ async fn dispatch_event(
+                 // The existing reset barrier keeps terminal input blocked until then.
+                 self.pending_thread_switch_resets += 1;
+                 self.app_event_tx.send(AppEvent::FinishPromptRevert {
+-                    thread_id, nth_user_message,
++                    thread_id, nth_user_message: first_prompt,
+                 });
+             }
+             AppEvent::FinishPromptRevert { thread_id, nth_user_message } => {
+diff --git a/tui/src/app/side.rs b/tui/src/app/side.rs
+index 0b29c0..f7daf8 100644
+--- a/tui/src/app/side.rs
++++ b/tui/src/app/side.rs
+@@ -212,6 +212,20 @@ pub(super) async fn running_side_thread_id(&self) -> Option<ThreadId> {
+         None
+     }
+ 
++    /// Retrieve whether the displayed thread is a temporary side chat.
++    ///
++    /// Temporary side chats are ephemeral threads, which the app-server refuses
++    /// to revert, so `/rewind` has to decline before sending the request.
++    pub(crate) fn displayed_thread_is_temporary_side_chat(&self) -> bool {
++        let Some(thread_id) = self.chat_widget.thread_id() else {
++            return false;
++        };
++        self.threads
++            .side_threads
++            .get(&thread_id)
++            .is_some_and(|side| side.storage == SideChatStorage::Temporary)
++    }
++
+     pub(super) fn sync_side_thread_ui(&mut self) {
+         if self.zoomed_thread.is_some() && self.zoomed_thread != self.open_pane_focus() {
+             self.zoomed_thread = None;
+diff --git a/tui/src/app_backtrack.rs b/tui/src/app_backtrack.rs
+index 72f164..8549b0 100644
+--- a/tui/src/app_backtrack.rs
++++ b/tui/src/app_backtrack.rs
+@@ -57,6 +57,8 @@
+ const NO_PREVIOUS_MESSAGE_TO_EDIT: &str = "No previous message to edit.";
+ pub(crate) const SIDE_EDIT_PREVIOUS_UNAVAILABLE_MESSAGE: &str =
+     "Editing previous prompts is unavailable in side conversations.";
++pub(crate) const SIDE_REWIND_UNAVAILABLE_MESSAGE: &str =
++    "Rewind is unavailable in a temporary side conversation. Rewind from the main thread instead.";
+ 
+ /// Aggregates all backtrack-related state used by the App.
+ #[derive(Default)]
+@@ -165,6 +167,43 @@ pub(crate) fn handle_backtrack_esc_key(&mut self, tui: &mut tui::Tui) {
+         }
+     }
+ 
++    /// Revert before the most recent prompt without previewing the transcript first.
++    ///
++    /// Unlike the Esc gesture, `/rewind` never opens the browsing overlay, so it
++    /// has to resolve the highlighted prompt itself rather than depend on primed
++    /// backtrack state. We reuse the same revert path so both entry points share
++    /// one set of guards.
++    ///
++    /// A side conversation rewinds its own copy of the transcript, so the parent
++    /// thread keeps everything it had. Only a temporary side chat is off limits,
++    /// because the app-server will not revert an ephemeral thread.
++    pub(crate) fn rewind_latest_prompt(&mut self) {
++        if self.displayed_thread_is_temporary_side_chat() {
++            self.chat_widget
++                .add_error_message(SIDE_REWIND_UNAVAILABLE_MESSAGE.to_string());
++            return;
++        }
++        if !has_backtrack_target(&self.transcript_cells) {
++            self.chat_widget
++                .add_info_message(NO_PREVIOUS_MESSAGE_TO_EDIT.to_string(), /*hint*/ None);
++            return;
++        }
++
++        self.backtrack.base_id = self.chat_widget.thread_id();
++        // We already know at least one user prompt exists, so this cannot underflow.
++        self.backtrack.nth_user_message = user_count(&self.transcript_cells) - 1;
++
++        // The selection check also rejects a thread that changed underneath us,
++        // which the Esc path can absorb silently but a typed command cannot.
++        let Some(selection) = self.confirm_backtrack_from_main() else {
++            self.chat_widget.add_error_message(
++                "The previous prompt is no longer available to rewind to.".to_string(),
++            );
++            return;
++        };
++        self.revert_to_selection(selection);
++    }
++
+     /// Revert the current thread before the selected prompt.
+     pub(crate) fn apply_backtrack_selection(&mut self, selection: BacktrackSelection) {
+         if self.chat_widget.side_conversation_active() {
+@@ -174,6 +213,11 @@ pub(crate) fn apply_backtrack_selection(&mut self, selection: BacktrackSelection
+             return;
+         }
+ 
++        self.revert_to_selection(selection);
++    }
++
++    /// Revert a selection whose caller already vetted side-conversation access.
++    fn revert_to_selection(&mut self, selection: BacktrackSelection) {
+         if self.chat_widget.thread_id() != Some(selection.thread_id) {
+             return;
+         }
+@@ -612,21 +656,23 @@ pub(crate) fn loaded_prompt_boundaries(turns: &[Turn]) -> Vec<(String, Option<St
+         .collect()
+ }
+ 
+-/// Find the persisted turn that contains a selected transcript prompt.
++/// Find the turn to revert for a selected transcript prompt.
+ ///
+ /// Replay hides review prompts and other display-empty inputs, so the selected ordinal must be
+ /// resolved against the same visible projection before restoring its canonical mention bindings.
+ /// On success, retain only the displayed prefix preceding the selected turn.
+ ///
+-/// A turn can contain multiple user messages when it was steered. Only its initial prompt can be
+-/// reopened independently because app-server cannot revert in the middle of a turn.
++/// Reverts are turn-granular because app-server cannot revert in the middle of a turn, so a
++/// selected steer discards its turn's opening prompt too. `prompt` then becomes that opening
++/// prompt, which is the one the trimmed transcript ends with, and the returned ordinal marks
++/// where the displayed trim belongs.
+ pub(crate) fn backtrack_revert_before_turn_id(
+     projection: MentionProjection,
+     turns: &mut Vec<Turn>,
+     loaded: &[(String, Option<String>)],
+     nth_user_message: usize,
+     prompt: &mut UserMessage,
+-) -> Result<String> {
++) -> Result<(String, usize)> {
+     // Items are paged in completion order. A late result can leave multiple turns
+     // partially loaded, so each turn has its own boundary. New live turns follow
+     // the loaded tail and have no clipped items.
+@@ -658,6 +704,10 @@ pub(crate) fn backtrack_revert_before_turn_id(
+     let mut visible_user_messages_seen = 0_usize;
+     let mut review_mode = false;
+     for (turn_index, turn) in turns.iter().enumerate() {
++        // Visible prompts already counted inside this turn. Reverting removes the
++        // whole turn, so its opening prompt is where the transcript trim belongs.
++        let mut visible_prompts_in_turn = 0_usize;
++        let mut turn_opening: Option<UserMessage> = None;
+         let first_item = offsets[turn_index];
+         let hidden_nested_review_turn = turn_index > 0
+             && turns.get(turn_index - 1).is_some_and(|previous| {
+@@ -670,13 +720,6 @@ pub(crate) fn backtrack_revert_before_turn_id(
+                         matches!(&item.payload, ThreadItemPayload::ExitedReviewMode { .. })
+                     })
+             });
+-        // Clipped items affect whether an input is a steer, but were never displayed and
+-        // therefore must not change the transcript's review visibility or prompt ordinals.
+-        let mut user_messages_in_turn = turn
+-            .item_payloads()
+-            .take(first_item)
+-            .filter(|item| matches!(item, ThreadItemPayload::UserMessage { .. }))
+-            .count();
+         for item in &turn.items[first_item..] {
+             let content = match &item.payload {
+                 ThreadItemPayload::EnteredReviewMode { .. } => {
+@@ -690,8 +733,6 @@ pub(crate) fn backtrack_revert_before_turn_id(
+                 ThreadItemPayload::UserMessage { content, .. } => content,
+                 _ => continue,
+             };
+-            let is_steer = user_messages_in_turn > 0;
+-            user_messages_in_turn = user_messages_in_turn.saturating_add(/*rhs*/ 1);
+             if review_mode {
+                 continue;
+             }
+@@ -711,15 +752,36 @@ pub(crate) fn backtrack_revert_before_turn_id(
+             {
+                 continue;
+             }
++            if visible_prompts_in_turn == 0 {
++                let (mention_bindings, text_elements) = recalled_mentions(content);
++                // Match the original transcript first. Only the editable copy gets quote framing.
++                let text = display
++                    .editable_reply_text()
++                    .unwrap_or_else(|| display.message.clone());
++                let opening = UserMessage {
++                    text,
++                    local_images: display
++                        .local_images
++                        .iter()
++                        .enumerate()
++                        .map(|(index, path)| LocalImageAttachment {
++                            placeholder: local_image_label_text(index + 1),
++                            path: path.clone(),
++                        })
++                        .collect(),
++                    remote_image_urls: display.remote_image_urls.clone(),
++                    text_elements,
++                    mention_bindings,
++                };
++                turn_opening = Some(opening);
++            }
+             if visible_user_messages_seen != nth_user_message {
+                 visible_user_messages_seen =
+                     visible_user_messages_seen.saturating_add(/*rhs*/ 1);
++                visible_prompts_in_turn = visible_prompts_in_turn.saturating_add(/*rhs*/ 1);
+                 continue;
+             }
+ 
+-            if is_steer {
+-                bail!("the selected prompt is a steer and cannot be edited independently");
+-            }
+             if matches!(turn.status, TurnStatus::InProgress) {
+                 bail!("the selected prompt belongs to a turn that is still in progress");
+             }
+@@ -732,18 +794,19 @@ pub(crate) fn backtrack_revert_before_turn_id(
+             {
+                 bail!("the selected transcript prompt no longer matches the persisted thread");
+             }
+-            (prompt.mention_bindings, prompt.text_elements) = recalled_mentions(content);
+-            // Match the original transcript first. Only the editable copy gets quote framing.
+-            if let Some(text) = display.editable_reply_text() {
+-                prompt.text = text;
+-            }
+-
++            // SANITY: every visible prompt captures this turn's opening before the
++            // ordinal check above, so a resolved selection always has one.
++            let Some(opening) = turn_opening else {
++                bail!("the selected prompt was not found in the persisted thread");
++            };
++            let first_prompt = visible_user_messages_seen.saturating_sub(visible_prompts_in_turn);
+             let before_turn_id = turn.id.clone();
++            *prompt = opening;
+             turns.truncate(turn_index);
+             for (turn, offset) in turns.iter_mut().zip(offsets) {
+                 turn.items.drain(..offset);
+             }
+-            return Ok(before_turn_id);
++            return Ok((before_turn_id, first_prompt));
+         }
+         if turn.status == TurnStatus::Interrupted {
+             review_mode = false;
+@@ -940,7 +1003,8 @@ fn backtrack_revert_before_turn_id_resolves_first_and_later_prompts() {
+                 /*nth_user_message*/ 0,
+                 &mut prompt("turn-1-prompt-0"),
+             )
+-            .expect("first prompt should resolve"),
++            .expect("first prompt should resolve")
++            .0,
+             "turn-1".to_string()
+         );
+         assert_eq!(
+@@ -951,32 +1015,33 @@ fn backtrack_revert_before_turn_id_resolves_first_and_later_prompts() {
+                 /*nth_user_message*/ 1,
+                 &mut prompt("turn-2-prompt-0"),
+             )
+-            .expect("later prompt should resolve"),
++            .expect("later prompt should resolve")
++            .0,
+             "turn-2".to_string()
+         );
+     }
+ 
+     #[test]
+-    fn backtrack_revert_before_turn_id_rejects_mid_turn_steers() {
++    fn backtrack_revert_reverts_whole_turn_for_mid_turn_steers() {
+         let mut turns = vec![turn(
+             "turn-1",
+             TurnStatus::Completed,
+             /*user_messages*/ 2,
+         )];
++        let mut selected = prompt("turn-1-prompt-1");
+ 
+-        let error = backtrack_revert_before_turn_id(
++        let revert = backtrack_revert_before_turn_id(
+             MentionProjection::Unchanged,
+             &mut turns,
+             &[],
+             /*nth_user_message*/ 1,
+-            &mut prompt("turn-1-prompt-1"),
++            &mut selected,
+         )
+-        .expect_err("a steer cannot be edited independently");
++        .expect("a steer reverts its whole turn");
+ 
+-        assert_eq!(
+-            error.to_string(),
+-            "the selected prompt is a steer and cannot be edited independently"
+-        );
++        assert_eq!(revert, ("turn-1".to_string(), 0));
++        assert_eq!(selected.text, "turn-1-prompt-0");
++        assert!(turns.is_empty());
+     }
+ 
+     #[test]
+@@ -1017,14 +1082,15 @@ fn backtrack_revert_skips_unloaded_prompts_after_a_late_item() {
+                 /*nth_user_message*/ 0,
+                 &mut prompt("second-prompt-0"),
+             )
+-            .expect("edit the visible copy"),
++            .expect("edit the visible copy")
++            .0,
+             "fourth"
+         );
+         assert_eq!(turns, expected);
+     }
+ 
+     #[test]
+-    fn backtrack_revert_partial_history_does_not_make_a_steer_editable() {
++    fn backtrack_revert_partial_history_reopens_the_first_visible_prompt() {
+         let mut turns = vec![turn(
+             "turn-1",
+             TurnStatus::Completed,
+@@ -1034,18 +1100,19 @@ fn backtrack_revert_partial_history_does_not_make_a_steer_editable() {
+             turns[0].id.clone(),
+             Some(turns[0].items[1].id().to_string()),
+         );
+-        let error = backtrack_revert_before_turn_id(
++        let mut selected = prompt("turn-1-prompt-1");
++
++        let revert = backtrack_revert_before_turn_id(
+             MentionProjection::Unchanged,
+             &mut turns,
+             &[start_item],
+             /*nth_user_message*/ 0,
+-            &mut prompt("turn-1-prompt-1"),
++            &mut selected,
+         )
+-        .expect_err("the loaded page starts mid-turn");
+-        assert_eq!(
+-            error.to_string(),
+-            "the selected prompt is a steer and cannot be edited independently"
+-        );
++        .expect("the loaded page starts mid-turn, so its steer opens the turn");
++
++        assert_eq!(revert, ("turn-1".to_string(), 0));
++        assert_eq!(selected.text, "turn-1-prompt-1");
+     }
+ 
+     #[test]
+@@ -1134,7 +1201,8 @@ fn backtrack_revert_before_turn_id_skips_hidden_review_prompts() {
+                 /*nth_user_message*/ 1,
+                 &mut prompt("turn-2-prompt-0"),
+             )
+-            .expect("the visible prompt after review should resolve"),
++            .expect("the visible prompt after review should resolve")
++            .0,
+             "turn-2".to_string()
+         );
+         // This loaded page starts after the review marker, so its review prompt is visible.
+@@ -1150,7 +1218,8 @@ fn backtrack_revert_before_turn_id_skips_hidden_review_prompts() {
+                 /*nth_user_message*/ 1,
+                 &mut prompt("turn-2-prompt-0"),
+             )
+-            .expect("ordinal must match the clipped transcript"),
++            .expect("ordinal must match the clipped transcript")
++            .0,
+             "turn-2"
+         );
+     }
+@@ -1222,7 +1291,8 @@ fn backtrack_revert_before_turn_id_skips_hidden_nested_review_prompts() {
+                 /*nth_user_message*/ 0,
+                 &mut prompt("turn-2-prompt-0"),
+             )
+-            .expect("the visible prompt after a nested review should resolve"),
++            .expect("the visible prompt after a nested review should resolve")
++            .0,
+             "turn-2".to_string()
+         );
+     }
+@@ -1325,7 +1395,8 @@ fn backtrack_revert_before_turn_id_restores_canonical_mention_bindings() {
+                 /*nth_user_message*/ 1,
+                 &mut selected_prompt,
+             )
+-            .expect("the selected prompt should resolve"),
++            .expect("the selected prompt should resolve")
++            .0,
+             "turn-2".to_string()
+         );
+         assert_eq!(
+diff --git a/tui/src/app_event.rs b/tui/src/app_event.rs
+index 376a66..2bbe48 100644
+--- a/tui/src/app_event.rs
++++ b/tui/src/app_event.rs
+@@ -942,6 +942,13 @@ pub(crate) enum AppEvent {
+         name: Option<String>,
+     },
+ 
++    /// Revert before the most recent prompt, resolving it from the transcript.
++    ///
++    /// This is the `/rewind` request. It stays separate from the revert event so
++    /// the prompt-identity guards on [`AppEvent::RevertSessionForPromptEdit`] keep
++    /// running against a selection the composer could not have forged.
++    RewindLatestPrompt,
++
+     /// Revert before a selected prompt, retaining its identity across queued history pages.
+     RevertSessionForPromptEdit {
+         thread_id: ThreadId,
+diff --git a/tui/src/app_server_session/side_chat_history.rs b/tui/src/app_server_session/side_chat_history.rs
+index 781ed2..4ff664 100644
+--- a/tui/src/app_server_session/side_chat_history.rs
++++ b/tui/src/app_server_session/side_chat_history.rs
+@@ -17,18 +17,43 @@
+ use std::io;
+ use std::path::Path;
+ 
++/// Where the side-conversation bootstrap items live relative to one rollout file.
++pub(super) enum SideChatBoundary {
++    /// This file holds the boundary, written at the enclosed timestamp.
++    Found(String),
++    /// This file defers its retained prefix to an ancestor, which is how a
++    /// reverted side chat keeps the bootstrap items it no longer stores itself.
++    PrefixReferenced,
++    /// This rollout is not a side conversation.
++    NotSideChat,
++}
++
+ pub(super) async fn side_context_checkpoint(path: Option<&Path>) -> io::Result<Option<String>> {
++    match scan_side_chat_boundary(path).await? {
++        SideChatBoundary::Found(timestamp) => Ok(Some(timestamp)),
++        _ => Ok(None),
++    }
++}
++
++/// Locate the boundary in one rollout file, without following its lineage.
++async fn scan_side_chat_boundary(path: Option<&Path>) -> io::Result<SideChatBoundary> {
+     let Some(path) = path else {
+-        return Ok(None);
++        return Ok(SideChatBoundary::NotSideChat);
+     };
+     let mut reader = codex_rollout::open_rollout_line_reader(path).await?;
+     // The two bootstrap items are written before the first child turn. Inspect
+     // only the child's own records, even when its parent has side context.
+     let mut has_policy = false;
++    let mut deferred_prefix = false;
+     while let Some(line) = reader.next_line().await? {
+         let record = codex_rollout::parse_rollout_line(&line)?;
+         match record.item {
+-            RolloutItem::SessionMeta(meta) if !meta.meta.attached_thread => return Ok(None),
++            RolloutItem::SessionMeta(meta) => {
++                if !meta.meta.attached_thread {
++                    return Ok(SideChatBoundary::NotSideChat);
++                }
++                deferred_prefix = meta.meta.history_base.is_some();
++            }
+             RolloutItem::ResponseItem(ResponseItemEnvelope {
+                 item: ResponseItem::Message { role, content, .. },
+                 ..
+@@ -39,7 +64,7 @@ pub(super) async fn side_context_checkpoint(path: Option<&Path>) -> io::Result<O
+                 match role.as_str() {
+                     "developer" => has_policy |= SideConversationPolicy::matches_text(text),
+                     "user" if has_policy && text.lines().next() == Some(SIDE_BOUNDARY_TITLE) => {
+-                        return Ok(Some(record.timestamp));
++                        return Ok(SideChatBoundary::Found(record.timestamp));
+                     }
+                     _ => {}
+                 }
+@@ -51,7 +76,11 @@ pub(super) async fn side_context_checkpoint(path: Option<&Path>) -> io::Result<O
+             _ => {}
+         }
+     }
+-    Ok(None)
++    Ok(if deferred_prefix {
++        SideChatBoundary::PrefixReferenced
++    } else {
++        SideChatBoundary::NotSideChat
++    })
+ }
+ 
+ fn name_written_before_boundary(written: &str, checkpoint: &str) -> bool {
+@@ -250,9 +279,13 @@ pub(crate) async fn list_saved_side_chats(
+             let Ok(id) = ThreadId::from_string(&thread.id) else {
+                 continue;
+             };
+-            let checkpoint = match side_context_checkpoint(thread.path.as_deref()).await {
+-                Ok(Some(timestamp)) => timestamp,
+-                Ok(None) => continue,
++            let checkpoint = match scan_side_chat_boundary(thread.path.as_deref()).await {
++                Ok(SideChatBoundary::Found(timestamp)) => Some(timestamp),
++                // A reverted side chat keeps its bootstrap items in the ancestor it
++                // references. The chat is still here, so list it; only the name
++                // heuristic below has no boundary timestamp to work with.
++                Ok(SideChatBoundary::PrefixReferenced) => None,
++                Ok(SideChatBoundary::NotSideChat) => continue,
+                 Err(error) => {
+                     tracing::warn!(%id, %error, "failed to read side chat context");
+                     continue;
+@@ -260,12 +293,15 @@ pub(crate) async fn list_saved_side_chats(
+             };
+             // Older servers write the inherited name during fork, before the TUI installs the
+             // side-chat boundary. A later name write is an explicit rename, even to the same text.
+-            let name = thread.name.filter(|name| {
+-                !indexed_names.get(&id).is_some_and(|entry| {
+-                    entry.thread_name == *name
+-                        && name_written_before_boundary(&entry.updated_at, &checkpoint)
+-                })
+-            });
++            let name = match checkpoint {
++                Some(checkpoint) => thread.name.filter(|name| {
++                    !indexed_names.get(&id).is_some_and(|entry| {
++                        entry.thread_name == *name
++                            && name_written_before_boundary(&entry.updated_at, &checkpoint)
++                    })
++                }),
++                None => thread.name,
++            };
+             let preview = if name.is_none() {
+                 self.side_chat_prompt(id, SortDirection::Asc)
+                     .await
+diff --git a/tui/src/chatwidget/slash_dispatch.rs b/tui/src/chatwidget/slash_dispatch.rs
+index 37b7a6..401f26 100644
+--- a/tui/src/chatwidget/slash_dispatch.rs
++++ b/tui/src/chatwidget/slash_dispatch.rs
+@@ -7,6 +7,7 @@
+ 
+ use super::*;
+ use crate::app::WindowsSandboxHost;
++use crate::app_backtrack::SIDE_REWIND_UNAVAILABLE_MESSAGE;
+ use crate::app_event::ManagedWorktreeMode;
+ use crate::app_event::ThreadGoalSetMode;
+ use crate::bottom_pane::prompt_args::parse_slash_name;
+@@ -411,6 +412,41 @@ fn dispatch_command_from_source(
+             SlashCommand::Fork => {
+                 self.show_session_checkout_picker(ManagedWorktreeMode::Fork, /*name*/ None);
+             }
++            SlashCommand::Rewind => {
++                // A temporary side chat is an ephemeral thread, which the
++                // app-server will not revert, so decline before confirming.
++                if self.active_side_conversation && self.config.ephemeral {
++                    self.add_error_message(SIDE_REWIND_UNAVAILABLE_MESSAGE.to_string());
++                    return;
++                }
++                self.bottom_pane.show_selection_view(SelectionViewParams {
++                    title: Some("Rewind to the previous prompt?".to_string()),
++                    subtitle: Some(
++                        "That turn is discarded and its prompt returns to the composer."
++                            .to_string(),
++                    ),
++                    footer_hint: Some(standard_popup_hint_line()),
++                    items: vec![
++                        SelectionItem {
++                            name: "No, keep this conversation".to_string(),
++                            description: Some("Return to the current session".to_string()),
++                            dismiss_on_select: true,
++                            ..Default::default()
++                        },
++                        SelectionItem {
++                            name: "Yes, rewind".to_string(),
++                            description: Some("Discard it and edit the prompt".to_string()),
++                            actions: vec![Box::new(|tx| {
++                                tx.send(AppEvent::RewindLatestPrompt);
++                            })],
++                            dismiss_on_select: true,
++                            ..Default::default()
++                        },
++                    ],
++                    ..SelectionViewParams::confirmation()
++                });
++                self.request_redraw();
++            }
+             SlashCommand::Worktree => {
+                 self.show_managed_worktree_picker();
+             }
+@@ -1495,6 +1531,7 @@ fn queued_command_drain_result(&self, cmd: SlashCommand) -> QueueDrain {
+             | SlashCommand::Clear
+             | SlashCommand::Resume
+             | SlashCommand::Fork
++            | SlashCommand::Rewind
+             | SlashCommand::Init
+             | SlashCommand::Compact
+             | SlashCommand::Review
+diff --git a/tui/src/slash_command.rs b/tui/src/slash_command.rs
+index 9e5a83..ccc818 100644
+--- a/tui/src/slash_command.rs
++++ b/tui/src/slash_command.rs
+@@ -35,6 +35,7 @@ pub enum SlashCommand {
+     Delete,
+     Resume,
+     Fork,
++    Rewind,
+     Worktree,
+     App,
+     Init,
+@@ -109,6 +110,7 @@ pub fn description(self) -> &'static str {
+             SlashCommand::Delete => "permanently delete this session",
+             SlashCommand::Clear => "clear the terminal and start a new chat",
+             SlashCommand::Fork => "fork the current chat",
++            SlashCommand::Rewind => "drop the last turn and reopen its prompt for editing",
+             SlashCommand::Worktree => "start or continue a conversation in a new worktree",
+             SlashCommand::App => "continue this session in the Desktop app",
+             SlashCommand::Quit | SlashCommand::Exit => "exit Codex",
+@@ -212,6 +214,7 @@ pub fn available_in_side_conversation(self) -> bool {
+         matches!(
+             self,
+             SlashCommand::Copy
++                | SlashCommand::Rewind
+                 | SlashCommand::Archive
+                 | SlashCommand::Dot
+                 | SlashCommand::Agents
+@@ -272,6 +275,7 @@ pub fn available_during_task(self) -> bool {
+         match self {
+             SlashCommand::Delete
+             | SlashCommand::Fork
++            | SlashCommand::Rewind
+             | SlashCommand::Worktree
+             | SlashCommand::Init
+             | SlashCommand::Compact
+-- 
+2.56.1
+

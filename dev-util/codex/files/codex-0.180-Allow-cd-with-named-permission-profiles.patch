@@ -1,0 +1,306 @@
+From 76e8ae12e5e3717241305d6332f15f945a0ce1de Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Fri, 25 Dec 2026 22:15:20 -0800
+Subject: [PATCH] Allow /cd with named permission profiles
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Usage of named profiles during a /cd result in an error ala:
+
+> Changing directories with a named profile is not supported.
+
+One of the cumbersome workarounds is to select one of the default
+profiles, perform the /cd, and then switch to the previous profile.
+
+With this change we re-resolve the confirmed profile in the destination
+and keep guards for pending or unverifiable cases.
+
+Signed-off-by: Daniel Müller <deso@posteo.net>
+---
+ codex-rs/tui/src/app/config_persistence.rs |  31 ++++
+ codex-rs/tui/src/app/working_directory.rs  | 162 +++++++++++++++++++--
+ 2 files changed, 178 insertions(+), 15 deletions(-)
+
+diff --git a/tui/src/app/config_persistence.rs b/tui/src/app/config_persistence.rs
+index b0bc96..620f5a 100644
+--- a/tui/src/app/config_persistence.rs
++++ b/tui/src/app/config_persistence.rs
+@@ -70,15 +70,46 @@ pub(super) async fn rebuild_config_for_cwd(&self, cwd: PathBuf) -> Result<Config
+         .await
+     }
+ 
++    pub(super) async fn rebuild_config_for_cwd_and_profile(
++        &self,
++        cwd: PathBuf,
++        profile_id: &str,
++    ) -> Result<Config> {
++        self.rebuild_config_for_cwd_from_with_profile(
++            &self.config,
++            &self.local_settings,
++            &self.app_server_target,
++            cwd,
++            Some(profile_id.to_string()),
++        )
++        .await
++    }
++
+     pub(super) fn rebuild_config_for_cwd_from(
+         &self,
+         base: &Config,
+         local: &crate::local_settings::LocalSettings,
+         target: &AppServerTarget,
+         cwd: PathBuf,
++    ) -> impl std::future::Future<Output = Result<Config>> + use<> {
++        self.rebuild_config_for_cwd_from_with_profile(base, local, target, cwd, None)
++    }
++
++    fn rebuild_config_for_cwd_from_with_profile(
++        &self,
++        base: &Config,
++        local: &crate::local_settings::LocalSettings,
++        target: &AppServerTarget,
++        cwd: PathBuf,
++        profile_id: Option<String>,
+     ) -> impl std::future::Future<Output = Result<Config>> + use<> {
+         let mut overrides = self.harness_overrides.clone();
+         overrides.cwd = Some(cwd.clone());
++        if let Some(profile_id) = profile_id {
++            overrides.sandbox_mode = None;
++            overrides.permission_profile = None;
++            overrides.default_permissions = Some(profile_id);
++        }
+         let cwd_display = cwd.display().to_string();
+         // A remote app server's execution config can name a home on another machine.
+         let codex_home = if target.uses_remote_workspace() {
+diff --git a/tui/src/app/working_directory.rs b/tui/src/app/working_directory.rs
+index 80da63..f85898 100644
+--- a/tui/src/app/working_directory.rs
++++ b/tui/src/app/working_directory.rs
+@@ -7,12 +7,47 @@
+ use crate::app_event::ManagedWorktreeTransition;
+ use crate::history_cell::McpInventoryLoadingCell as LoadingCell;
+ use crate::terminal_visualization_instructions::with_terminal_visualization_instructions;
++use codex_protocol::models::ManagedFileSystemPermissions;
++use codex_protocol::permissions::FileSystemPath;
++use codex_protocol::permissions::FileSystemSpecialPath;
++use codex_protocol::permissions::project_roots_glob_pattern;
++use std::path::Path;
+ 
+ enum DestinationConfig {
+     Load,
+     Prepared(Box<Config>),
+ }
+ 
++/// Remove workspace-root bindings so profile definitions can be compared across cwds.
++fn profile_definition_without_workspace_roots(profile: &PermissionProfile) -> PermissionProfile {
++    let PermissionProfile::Managed {
++        file_system,
++        network,
++    } = profile
++    else {
++        return profile.clone();
++    };
++    let mut file_system = file_system.clone();
++    if let ManagedFileSystemPermissions::Restricted { entries, .. } = &mut file_system {
++        let project_roots_prefix = project_roots_glob_pattern(Path::new(""));
++        entries.retain(|entry| match &entry.path {
++            FileSystemPath::Special {
++                value: FileSystemSpecialPath::ProjectRoots { .. },
++            } => !entry.access.can_write(),
++            FileSystemPath::GlobPattern { pattern }
++                if pattern.starts_with(&project_roots_prefix) =>
++            {
++                !entry.access.can_write()
++            }
++            _ => true,
++        });
++    }
++    PermissionProfile::Managed {
++        file_system,
++        network: *network,
++    }
++}
++
+ /// Session and configuration prepared before the event loop attaches a managed checkout.
+ pub(super) struct ManagedWorktreeAttach {
+     started: AppServerStartedThread,
+@@ -181,13 +216,13 @@ async fn change_working_directory_with_managed(
+                 "Changing directories with a named profile is not supported.",
+             );
+         }
+-        let selected_profile = self
++        let pending_profile = self
+             .threads
+             .overview
+             .requested_permission_profiles
+             .get(&thread_id)
+             .cloned();
+-        if selected_profile
++        if pending_profile
+             .as_ref()
+             .is_some_and(|profile| !profile.profile_id.starts_with(':'))
+         {
+@@ -195,6 +230,45 @@ async fn change_working_directory_with_managed(
+                 "Changing directories with an unconfirmed named profile is not supported.",
+             );
+         }
++        let active_profile = self
++            .chat_widget
++            .config_ref()
++            .permissions
++            .active_permission_profile();
++        let has_saved_history = self
++            .chat_widget
++            .rollout_path()
++            .as_deref()
++            .is_some_and(rollout_path_is_resumable);
++        let reapply_profile = if matches!(&destination_config, DestinationConfig::Load)
++            && has_saved_history
++            && pending_profile.is_none()
++            && self.app_server_target.thread_params_mode()
++                == crate::app_server_session::ThreadParamsMode::Embedded
++        {
++            active_profile.filter(|profile| {
++                !profile.id.starts_with(':')
++                    && self
++                        .config
++                        .custom_permission_profiles
++                        .iter()
++                        .any(|candidate| candidate.id == profile.id)
++            })
++        } else {
++            None
++        };
++        let reapply_active_profile = reapply_profile.is_some();
++        let selected_profile = pending_profile.or_else(|| {
++            reapply_profile.as_ref().map(|active| {
++                let config = self.chat_widget.config_ref();
++                PermissionProfileSelection {
++                    profile_id: active.id.clone(),
++                    approval_policy: Some(config.permissions.approval_policy.value().into()),
++                    approvals_reviewer: Some(config.approvals_reviewer),
++                    display_label: active.id.clone(),
++                }
++            })
++        });
+         let cells = &self.transcript_cells;
+         if cells.iter().any(|cell| cell.as_any().is::<LoadingCell>()) {
+             return self.working_directory_error("MCP inventory is still loading.");
+@@ -235,7 +309,7 @@ async fn change_working_directory_with_managed(
+             .permissions
+             .active_permission_profile()
+             .is_some_and(|p| !p.id.starts_with(':'));
+-        if has_rollout && !is_new_worktree && named_source {
++        if has_rollout && !is_new_worktree && named_source && !reapply_active_profile {
+             return self.working_directory_error(
+                 "Changing directories with a named profile is not supported.",
+             );
+@@ -272,13 +346,60 @@ async fn change_working_directory_with_managed(
+             .collect();
+         let mut config = match destination_config {
+             DestinationConfig::Prepared(config) => *config,
+-            DestinationConfig::Load => match self.rebuild_config_for_cwd(cwd.to_path_buf()).await {
+-                Ok(config) => config,
+-                Err(err) => {
+-                    return self.working_directory_error(format!("Cannot load {cwd:?}: {err}"));
++            DestinationConfig::Load => {
++                let result = if let Some(profile_id) =
++                    reapply_profile.as_ref().map(|profile| profile.id.as_str())
++                {
++                    self.rebuild_config_for_cwd_and_profile(cwd.to_path_buf(), profile_id)
++                        .await
++                } else {
++                    self.rebuild_config_for_cwd(cwd.to_path_buf()).await
++                };
++                match result {
++                    Ok(config) => config,
++                    Err(err) => {
++                        return self.working_directory_error(format!("Cannot load {cwd:?}: {err}"));
++                    }
+                 }
+-            },
++            }
+         };
++        let source_config = if let Some(active) = reapply_profile.as_ref() {
++            let source_cwd = self.chat_widget.config_ref().cwd.to_path_buf();
++            match self
++                .rebuild_config_for_cwd_and_profile(source_cwd.clone(), &active.id)
++                .await
++            {
++                Ok(config) => Some(config),
++                Err(err) => {
++                    return self
++                        .working_directory_error(format!("Cannot load {source_cwd:?}: {err}"));
++                }
++            }
++        } else {
++            None
++        };
++        if let (Some(source_config), Some(active)) = (source_config, reapply_profile.as_ref()) {
++            let source_definition = profile_definition_without_workspace_roots(
++                source_config.permissions.permission_profile(),
++            );
++            let destination_definition =
++                profile_definition_without_workspace_roots(config.permissions.permission_profile());
++            let source_active_id = source_config
++                .permissions
++                .active_permission_profile()
++                .map(|profile| profile.id);
++            let destination_active_id = config
++                .permissions
++                .active_permission_profile()
++                .map(|profile| profile.id);
++            if source_definition != destination_definition
++                || source_config.permissions.network != config.permissions.network
++                || source_active_id.as_deref() != Some(active.id.as_str())
++                || destination_active_id.as_deref() != Some(active.id.as_str())
++            {
++                return self.working_directory_error("Permission profile has different settings.");
++            }
++        }
+         let refreshed = if config.active_project.trust_level.is_none() {
+             if let Some(message) = check_background_terminals(
+                 app_server,
+@@ -494,13 +615,18 @@ async fn change_working_directory_with_managed(
+         has_rollout |= rollout.as_deref().is_some_and(rollout_path_is_resumable);
+         let preserve_history = has_rollout && !is_new_worktree;
+         // A saved fork must retain restrictions. A fresh replacement uses destination defaults.
+-        let source = self
+-            .chat_widget
+-            .confirmed_permissions
+-            .as_ref()
+-            .filter(|p| preserve_history && (selected_profile.is_none() || p.block_directory_fork))
+-            .cloned();
+-        if preserve_history && named_source {
++        let source = if reapply_active_profile {
++            None
++        } else {
++            self.chat_widget
++                .confirmed_permissions
++                .as_ref()
++                .filter(|p| {
++                    preserve_history && (selected_profile.is_none() || p.block_directory_fork)
++                })
++                .cloned()
++        };
++        if preserve_history && named_source && !reapply_active_profile {
+             return self.working_directory_error(
+                 "Changing directories with a named profile is not supported.",
+             );
+@@ -667,6 +793,12 @@ async fn change_working_directory_with_managed(
+             }
+             return self.working_directory_error("Requested directory or permissions not applied.");
+         }
++        if reapply_active_profile {
++            // Embedded execution uses the same resolved config as the fork request.
++            // Keep the full profile for later turns instead of the lossy display projection.
++            transitioned.session.permission_profile =
++                config.permissions.effective_permission_profile();
++        }
+         if let Some((manager, checkout, _, _)) = managed_worktree.as_ref()
+             && let Err(error) =
+                 manager.bind_thread(&checkout.root, &transitioned.session.thread_id.to_string())
+-- 
+2.56.1
+

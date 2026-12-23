@@ -1,0 +1,411 @@
+From f468bd5ca120b3656ad827f1ba3ff867d016dba8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Sun, 20 Dec 2026 17:27:11 -0800
+Subject: [PATCH] Automatically select the served model
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+In a local setup oftentimes only a single model is being served. It can
+still happen that different models are experimented with at different
+times, though. Codex always defaults to the configured model (for new
+sessions) or the previously used one (for resumed sessions) and shows
+an error if said model mismatches what is actually being served.
+
+With this change we probe the provider's models endpoint and select its
+sole advertised model for new and resumed sessions, while honoring
+explicit overrides. We do that as part of the first turn, which would
+also be when Codex regularly contacts the API endpoint for the first
+time.
+
+Signed-off-by: Daniel Müller <deso@posteo.net>
+---
+ .../request_processors/thread_processor.rs    |  34 ++++++
+ codex-rs/core/src/lib.rs                      |   1 +
+ codex-rs/core/src/session/thread_settings.rs  |  12 +++
+ codex-rs/core/src/session/turn_input.rs       |  76 ++++++++++++-
+ codex-rs/core/src/thread_manager.rs           |   7 ++
+ codex-rs/model-provider/src/lib.rs            |   1 +
+ .../model-provider/src/models_endpoint.rs     | 100 ++++++++++++++++++
+ 7 files changed, 229 insertions(+), 2 deletions(-)
+
+diff --git a/app-server/src/request_processors/thread_processor.rs b/app-server/src/request_processors/thread_processor.rs
+index 868ad3..d19b5c 100644
+--- a/app-server/src/request_processors/thread_processor.rs
++++ b/app-server/src/request_processors/thread_processor.rs
+@@ -1652,6 +1652,10 @@ async fn thread_start_task(
+     ) -> Result<(), JSONRPCErrorError> {
+         let thread_start_started_at = std::time::Instant::now();
+         let requested_cwd = typesafe_overrides.cwd.clone();
++        let model_override = typesafe_overrides.model.is_some()
++            || config_overrides
++                .as_ref()
++                .is_some_and(|overrides| overrides.contains_key("model"));
+         let mut config = config_manager
+             .load_with_overrides(config_overrides.clone(), typesafe_overrides.clone())
+             .await
+@@ -1889,6 +1893,14 @@ async fn thread_start_task(
+                 otel.name = "app_server.thread_start.config_snapshot",
+             ))
+             .await;
++        // Defer provider discovery until the first turn so startup does not require a running engine.
++        if !model_override {
++            thread
++                .thread_extension_data()
++                .insert(codex_core::PendingServedModelDiscovery {
++                    model: config_snapshot.model.clone(),
++                });
++        }
+         let mut thread = build_thread_from_loaded_snapshot(&thread, &config_snapshot)?;
+         thread.project_id = project_id.clone();
+         thread.daybreak_enabled = daybreak_enabled;
+@@ -4694,6 +4706,8 @@ async fn thread_resume_inner<'a>(
+             }
+         }
+         let response_history = thread_history.clone();
++        let discover_model_on_resume = matches!(&thread_history, InitialHistory::Resumed(_))
++            && !has_explicit_model_resume_override;
+ 
+         match self
+             .thread_manager
+@@ -4716,6 +4730,13 @@ async fn thread_resume_inner<'a>(
+                 session_configured,
+                 ..
+             }) => {
++                if discover_model_on_resume {
++                    codex_thread.thread_extension_data().insert(
++                        codex_core::PendingServedModelDiscovery {
++                            model: session_configured.model.clone(),
++                        },
++                    );
++                }
+                 let ThreadResumeTarget::Client(request_id) = target else {
+                     // Observe lifecycle events without attaching a client subscription.
+                     self.thread_watch_manager
+@@ -5090,6 +5111,19 @@ async fn resume_running_thread(
+                 &config_snapshot,
+                 selected_service_tier.as_deref(),
+             )?;
++            // A warm resume only arms discovery for an idle thread with no overrides.
++            if mismatch_details.is_empty()
++                && params.model.is_none()
++                && params.model_provider.is_none()
++                && params.config.is_none()
++                && !existing_thread.has_active_turn().await
++            {
++                existing_thread.thread_extension_data().insert(
++                    codex_core::PendingServedModelDiscovery {
++                        model: config_snapshot.model.clone(),
++                    },
++                );
++            }
+             if !mismatch_details.is_empty() {
+                 let has_subscribers = !self
+                     .thread_state_manager
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index 7e40e5..06e8cc 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -217,6 +217,7 @@ pub(crate) mod mentions {
+ pub use thread_manager::McpRefreshReason;
+ pub use thread_manager::NetworkProxyHosting;
+ pub use thread_manager::NewThread;
++pub use thread_manager::PendingServedModelDiscovery;
+ pub use thread_manager::PromptCacheKey;
+ pub use thread_manager::StartThreadOptions;
+ pub use thread_manager::StartupModels;
+diff --git a/core/src/session/thread_settings.rs b/core/src/session/thread_settings.rs
+index ecfe80..ff81ef 100644
+--- a/core/src/session/thread_settings.rs
++++ b/core/src/session/thread_settings.rs
+@@ -86,11 +86,23 @@ pub(super) async fn update(
+     overrides: impl Into<WithTurnExtensionData<ThreadSettingsOverrides>>,
+     reply_requested: bool,
+ ) -> ConstraintResult<SessionSettingsCommit> {
++    let overrides = overrides.into();
++    let collaboration_mode_changed_model = match overrides.request.collaboration_mode.as_ref() {
++        Some(mode) => session.collaboration_mode().await.model() != mode.model(),
++        None => false,
++    };
++    let model_selection = overrides.request.model.is_some() || collaboration_mode_changed_model;
+     let mut updates = prepare_update(overrides, &session.services.selected_capability_roots);
+     updates.persist_effort = updates.step_settings.effort.is_some()
+         || updates.step_settings.collaboration_mode.is_some();
+     updates.host_acceptance_in_reply = reply_requested;
+     let commit = session.update_settings(updates).await?;
++    if model_selection {
++        session
++            .services
++            .thread_extension_data
++            .remove::<crate::PendingServedModelDiscovery>();
++    }
+     let active_turn = session.active_turn.lock().await;
+     // A registered running task retains its lineage so it can be recovered after a daemon
+     // restart. Reservations and finishing turns have no interrupted work to continue.
+diff --git a/core/src/session/turn_input.rs b/core/src/session/turn_input.rs
+index 421852..346fb8 100644
+--- a/core/src/session/turn_input.rs
++++ b/core/src/session/turn_input.rs
+@@ -113,6 +113,49 @@ struct PreparedTurnInputSettings {
+     idle_admission: Option<DaybreakTurnAdmission>,
+ }
+ 
++/// Return a newly served model when discovery is still appropriate for this turn.
++async fn discover_served_model(
++    session: &Session,
++    discovery: &crate::PendingServedModelDiscovery,
++    updates: &SessionSettingsUpdate,
++) -> Option<String> {
++    let (current_mode, config, provider) = {
++        let state = session.state.lock().await;
++        (
++            state
++                .session_configuration
++                .step_settings
++                .collaboration_mode
++                .clone(),
++            Arc::clone(&state.session_configuration.original_config_do_not_use),
++            Arc::clone(&state.session_configuration.provider),
++        )
++    };
++    if current_mode.model() != discovery.model.as_str() {
++        return None;
++    }
++    let model_changed = updates
++        .step_settings
++        .model
++        .as_ref()
++        .is_some_and(|model| model.as_str() != current_mode.model())
++        || updates
++            .step_settings
++            .collaboration_mode
++            .as_ref()
++            .is_some_and(|mode| mode.model() != current_mode.model());
++    if model_changed {
++        return None;
++    }
++    if config.model_provider.is_amazon_bedrock() || config.model_provider.is_gcp() {
++        return None;
++    }
++    let model =
++        codex_model_provider::sole_served_model(provider.as_ref(), config.http_client_factory())
++            .await?;
++    (model.as_str() != current_mode.model()).then_some(model)
++}
++
+ impl PreparedTurnInputSettings {
+     /// Validates turn-input settings without applying them so rejected input
+     /// leaves the thread unchanged.
+@@ -180,14 +223,36 @@ async fn apply_started(
+         } else {
+             self.idle_admission
+         };
+-        let emit_thread_settings_applied = self.thread_settings_update.is_some();
+-        let _settings_guard = if emit_thread_settings_applied {
++        let had_thread_settings = self.thread_settings_update.is_some();
++        // Defer provider discovery until the first new turn is ready to commit its settings.
++        let discovery = session
++            .services
++            .thread_extension_data
++            .get::<crate::PendingServedModelDiscovery>();
++        // Keep the settings lock across discovery so a concurrent model edit cannot win a race.
++        let _settings_guard = if had_thread_settings || discovery.is_some() {
+             Some(thread_settings::acquire_persistence_lock(session).await)
+         } else {
+             None
+         };
+         let mut updates = self.thread_settings_update.unwrap_or_default();
+         updates.service_tier_for_turn = service_tier;
++        let mut emit_thread_settings_applied = had_thread_settings;
++        let discovered_model = match discovery.as_ref() {
++            Some(discovery) => discover_served_model(session, discovery, &updates).await,
++            None => None,
++        };
++        if let Some(model) = discovered_model {
++            let mut discovered_updates = updates.clone();
++            discovered_updates.step_settings.model = Some(model.clone());
++            if let Some(mode) = &mut discovered_updates.step_settings.collaboration_mode {
++                mode.settings.model = model;
++            }
++            if session.preview_settings(&discovered_updates).await.is_ok() {
++                updates = discovered_updates;
++                emit_thread_settings_applied = true;
++            }
++        }
+ 
+         let options = NewTurnContextOptions {
+             client_turn_id,
+@@ -214,6 +279,13 @@ async fn apply_started(
+                     .await?
+             }
+         };
++        // The first successful turn ends discovery, whether or not a sole model was found.
++        if turn_context.is_some() && discovery.is_some() {
++            session
++                .services
++                .thread_extension_data
++                .remove::<crate::PendingServedModelDiscovery>();
++        }
+         let Some((turn_context, settings_snapshot)) = turn_context else {
+             return Ok(None);
+         };
+diff --git a/core/src/thread_manager.rs b/core/src/thread_manager.rs
+index 617ce2..1d8692 100644
+--- a/core/src/thread_manager.rs
++++ b/core/src/thread_manager.rs
+@@ -420,6 +420,13 @@ pub enum PromptCacheKey {
+     Omit,
+ }
+ 
++/// Marks a fresh thread whose model should be discovered on its first turn.
++#[derive(Debug)]
++pub struct PendingServedModelDiscovery {
++    /// The model selected when the thread started.
++    pub model: String,
++}
++
+ pub struct StartThreadOptions {
+     /// Tool version captured by a host preparing a child on another runtime.
+     pub inherited_multi_agent_version: Option<MultiAgentVersion>,
+diff --git a/model-provider/src/lib.rs b/model-provider/src/lib.rs
+index 108b0a..d0187a 100644
+--- a/model-provider/src/lib.rs
++++ b/model-provider/src/lib.rs
+@@ -51,6 +51,7 @@
+ pub use codex_protocol::account::ProviderAccount;
+ pub use gateway_auth::GatewayAuthManager;
+ pub use local_auth::LocalProviderAuth;
++pub use models_endpoint::sole_served_model;
+ pub use provider::ModelProvider;
+ pub use provider::ModelProviderFuture;
+ pub use provider::ProviderAccountError;
+diff --git a/model-provider/src/models_endpoint.rs b/model-provider/src/models_endpoint.rs
+index 4945cb..e54ed2 100644
+--- a/model-provider/src/models_endpoint.rs
++++ b/model-provider/src/models_endpoint.rs
+@@ -36,22 +36,122 @@
+ use codex_otel::TelemetryAuthMode;
+ use codex_protocol::auth::AuthMode;
+ use codex_protocol::error::CodexErr;
++use codex_protocol::error::CodexErrorDetails;
+ use codex_protocol::error::Result as CoreResult;
+ use codex_response_debug_context::extract_response_debug_context;
+ use codex_response_debug_context::telemetry_transport_error_message;
+ use codex_runtime_agent_instance::RuntimeAuthManager;
+ use http::HeaderMap;
++use tokio::time::sleep;
+ use tokio::time::timeout;
+ 
+ use crate::auth::agent_identity_telemetry;
+ use crate::auth::uses_fedramp_api_key;
+ use crate::combined_auth::compose_auth;
++use crate::provider::ModelProvider;
+ use crate::provider::resolve_api_provider;
+ use crate::request_setup::resolve_request_auth;
+ 
+ const MODELS_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+ const MODELS_ENDPOINT: &str = "/models";
+ const FEDRAMP_CODEX_BASE_URL: &str = "https://gov.chatgpt.com/backend-api/codex";
++// A local inference server can still be starting when the first turn is requested.
++const SERVED_MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
++const SERVED_MODEL_RETRY_INTERVAL: Duration = Duration::from_millis(500);
++
++/// Return the only model advertised by an OpenAI-compatible provider.
++///
++/// Discovery is best effort. Transient provider failures are retried for a bounded period.
++/// Failures, timeouts, and responses with zero or multiple models return `None`.
++pub async fn sole_served_model(
++    provider: &dyn ModelProvider,
++    http_client_factory: HttpClientFactory,
++) -> Option<String> {
++    let result = timeout(SERVED_MODEL_DISCOVERY_TIMEOUT, async {
++        loop {
++            let attempt = timeout(
++                MODELS_REFRESH_TIMEOUT,
++                fetch_sole_served_model(provider, http_client_factory.clone()),
++            )
++            .await;
++            match attempt {
++                Ok(Ok(model)) => break model,
++                Ok(Err(error)) if is_retryable_served_model_error(&error) => {
++                    sleep(SERVED_MODEL_RETRY_INTERVAL).await;
++                }
++                Ok(Err(_)) => break None,
++                Err(_) => {
++                    sleep(SERVED_MODEL_RETRY_INTERVAL).await;
++                }
++            }
++        }
++    })
++    .await;
++    match result {
++        Ok(model) => model,
++        Err(_) => {
++            tracing::debug!("served-model discovery failed; using configured model");
++            None
++        }
++    }
++}
++
++/// Whether a failed discovery attempt may succeed after the provider finishes starting.
++fn is_retryable_served_model_error(error: &CodexErr) -> bool {
++    let is_server_error = match error.details() {
++        CodexErrorDetails::UnexpectedStatus(response) => response.status.is_server_error(),
++        _ => false,
++    };
++    is_server_error
++        || matches!(
++            error.details(),
++            CodexErrorDetails::ConnectionFailed(_)
++                | CodexErrorDetails::RequestTimeout
++                | CodexErrorDetails::RetryLimit(_)
++                | CodexErrorDetails::Stream(_)
++                | CodexErrorDetails::InternalServerError
++                | CodexErrorDetails::ServerOverloaded
++                | CodexErrorDetails::PolicyCapacityUnavailable
++        )
++}
++
++async fn fetch_sole_served_model(
++    provider: &dyn ModelProvider,
++    http_client_factory: HttpClientFactory,
++) -> CoreResult<Option<String>> {
++    #[derive(serde::Deserialize)]
++    struct ServedModelsResponse {
++        data: Vec<ServedModel>,
++    }
++
++    #[derive(serde::Deserialize)]
++    struct ServedModel {
++        id: String,
++    }
++
++    let request = crate::resolve_request(
++        provider,
++        /*scope*/ None,
++        /*routing*/ None,
++        http_client_factory,
++    )
++    .await?;
++    let request_url = request.api_provider.url_for_path(MODELS_ENDPOINT);
++    let transport = request.http_transport(MODELS_ENDPOINT)?;
++    let client = ModelsClient::new(transport, request.api_provider, request.api_auth);
++    let (body, _) = client
++        .list_models_raw(request_url, HeaderMap::new(), Some(1024 * 1024))
++        .await
++        .map_err(map_api_error)?;
++    let response: ServedModelsResponse = serde_json::from_slice(&body)?;
++    let [model] = response.data.as_slice() else {
++        return Ok(None);
++    };
++    if model.id.trim().is_empty() {
++        return Ok(None);
++    }
++    Ok(Some(model.id.clone()))
++}
+ 
+ fn catalog_dispatch_target(request_url: &str) -> &'static str {
+     CatalogLookupPurpose::dispatch_target(|expected| {
+-- 
+2.56.1
+
