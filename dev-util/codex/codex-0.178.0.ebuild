@@ -108,6 +108,7 @@ PATCHES=(
 	"${FILESDIR}"/${PN}-0.175-tui-Add-support-for-deleting-a-side-conversation.patch
 	"${FILESDIR}"/${PN}-0.175-tui-Set-submitted-prompts-apart-on-light-backgrounds.patch
 	"${FILESDIR}"/${PN}-0.178-Select-the-served-model-for-new-sessions.patch
+	"${FILESDIR}"/${PN}-0.178-tui-Differentiate-focused-resume-toolbar-values.patch
 )
 
 pkg_pretend() {

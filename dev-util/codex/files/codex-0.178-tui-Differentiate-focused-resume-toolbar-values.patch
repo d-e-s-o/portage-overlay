@@ -1,0 +1,60 @@
+From 1d7cf4ebe9a5b6617bbb5225fa5732a81f2853f0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
+Date: Tue, 22 Dec 2026 11:00:52 -0800
+Subject: [PATCH] tui: Differentiate focused resume toolbar values
+
+The active Filter, Status, and Sort values need a darker background on light
+terminals, with a clearer distinction between focused and unfocused states.
+This change darkens the active fills and strengthens the focused fill while
+leaving inactive values and session rows unchanged.
+---
+ codex-rs/tui/src/resume_picker.rs             | 16 ++++++++++++----
+ codex-rs/tui/src/resume_picker_color_tests.rs |  3 ++-
+ 2 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/tui/src/resume_picker.rs b/tui/src/resume_picker.rs
+index 967ff9..d541f3c 100644
+--- a/tui/src/resume_picker.rs
++++ b/tui/src/resume_picker.rs
+@@ -2862,12 +2862,20 @@ fn filter_control_spans(state: &PickerState, compact: bool) -> Vec<Span<'static>
+ fn toolbar_value(label: &'static str, active: bool, focused: bool) -> Span<'static> {
+     let value = format!(" {label} ");
+     if active {
+-        value.set_style(if focused {
++        let style = if focused {
+             crate::bottom_pane::active_tab_style()
+         } else {
+-            let style = crate::style::user_message_style().bold().not_dim();
+-            style.fg(readable_color_on(Color::Reset, style.bg))
+-        })
++            crate::style::user_message_style().bold().not_dim()
++        };
++        let style = match (default_bg(), style.bg.and_then(crate::style::explicit_rgb)) {
++            (Some(background), Some(fill)) if is_light(background) => {
++                let fill = best_color(blend((0, 0, 0), fill, if focused { 0.20 } else { 0.08 }));
++                let foreground = style.fg.unwrap_or(Color::Reset);
++                style.bg(fill).fg(readable_color_on(foreground, Some(fill)))
++            }
++            _ => style,
++        };
++        value.set_style(style)
+     } else {
+         value.set_style(secondary_text_style())
+     }
+diff --git a/tui/src/resume_picker_color_tests.rs b/tui/src/resume_picker_color_tests.rs
+index a70519..8245bf 100644
+--- a/tui/src/resume_picker_color_tests.rs
++++ b/tui/src/resume_picker_color_tests.rs
+@@ -319,7 +319,8 @@ async fn narrow_toolbar_keeps_keyboard_focused_control_visible() {
+                             .position(|row| row.contains(label))
+                             .expect("keyboard-focused toolbar control stays visible");
+                         let x = rows[y].find(value).unwrap();
+-                        let focused_style = crate::bottom_pane::active_tab_style();
++                        let focused_style =
++                            toolbar_value("Active", /*active*/ true, /*focused*/ true).style;
+                         let cells = (x..x + value.len())
+                             .map(|x| &frame.buffer[(x as u16, y as u16)])
+                             .collect::<Vec<_>>();
+-- 
+2.56.1
+
