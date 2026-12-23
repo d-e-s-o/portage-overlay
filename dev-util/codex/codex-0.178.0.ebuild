@@ -107,6 +107,7 @@ PATCHES=(
 	"${FILESDIR}"/${PN}-0.174-Stop-treating-forced-rm-commands-as-dangerous.patch
 	"${FILESDIR}"/${PN}-0.175-tui-Add-support-for-deleting-a-side-conversation.patch
 	"${FILESDIR}"/${PN}-0.175-tui-Set-submitted-prompts-apart-on-light-backgrounds.patch
+	"${FILESDIR}"/${PN}-0.178-Select-the-served-model-for-new-sessions.patch
 )
 
 pkg_pretend() {
