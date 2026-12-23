@@ -1,4 +1,4 @@
-From 5975d09dfc52cc3add4615e25acbe06b1ed1b588 Mon Sep 17 00:00:00 2001
+From 7d61c1fec1b01250c47c4719e75dd6b91364a8d0 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Daniel=20M=C3=BCller?= <deso@posteo.net>
 Date: Sun, 6 Dec 2026 21:08:04 -0800
 Subject: [PATCH] tui: Add support for rewinding the last turn
@@ -17,20 +17,20 @@ hooked up to non-ephemeral side conversation.
 
 Signed-off-by: Daniel Mueller <deso@posteo.net>
 ---
- codex-rs/tui/src/app/event_dispatch.rs        |  3 +
- codex-rs/tui/src/app/side.rs                  | 14 +++++
- codex-rs/tui/src/app_backtrack.rs             | 44 +++++++++++++
- codex-rs/tui/src/app_event.rs                 |  7 +++
- .../app_server_session/side_chat_history.rs   | 62 +++++++++++++++----
- codex-rs/tui/src/chatwidget/slash_dispatch.rs | 37 +++++++++++
- codex-rs/tui/src/slash_command.rs             |  4 ++
- 7 files changed, 158 insertions(+), 13 deletions(-)
+ codex-rs/tui/src/app/event_dispatch.rs        |  26 +++--
+ codex-rs/tui/src/app/side.rs                  |  14 +++
+ codex-rs/tui/src/app_backtrack.rs             | 101 ++++++++++++++----
+ codex-rs/tui/src/app_event.rs                 |   7 ++
+ .../app_server_session/side_chat_history.rs   |  62 ++++++++---
+ codex-rs/tui/src/chatwidget/slash_dispatch.rs |  37 +++++++
+ codex-rs/tui/src/slash_command.rs             |   4 +
+ 7 files changed, 208 insertions(+), 43 deletions(-)
 
 diff --git a/tui/src/app/event_dispatch.rs b/tui/src/app/event_dispatch.rs
-index 49b129..39dd3a 100644
+index d37d71..4d5cac 100644
 --- a/tui/src/app/event_dispatch.rs
 +++ b/tui/src/app/event_dispatch.rs
-@@ -983,6 +983,9 @@ async fn dispatch_event(
+@@ -1010,6 +1010,9 @@ async fn dispatch_event(
                  }
                  tui.frame_requester().schedule_frame();
              }
@@ -40,8 +40,53 @@ index 49b129..39dd3a 100644
              AppEvent::RevertSessionForPromptEdit {
                  thread_id,
                  selected_cell,
+@@ -1042,7 +1045,7 @@ async fn dispatch_event(
+                     return Ok(AppRunControl::Continue);
+                 };
+                 let nth_user_message = crate::app_backtrack::user_count(&self.transcript_cells[..index]);
+-                let selection: Result<(String, Vec<Turn>)> = async {
++                let selection: Result<(String, usize, Vec<Turn>)> = async {
+                     let channel = self.threads.thread_event_channels.get(&thread_id)
+                         .ok_or_else(|| color_eyre::eyre::eyre!("the selected thread is no longer available"))?;
+                     let (loaded, latest_turn_id) = {
+@@ -1066,16 +1069,17 @@ async fn dispatch_event(
+                     if thread.turns.last().map(|turn| &turn.id) != latest_turn_id.as_ref() {
+                         color_eyre::eyre::bail!("thread history changed; reload the session before editing this prompt");
+                     }
+-                    let before_turn_id = crate::app_backtrack::backtrack_revert_before_turn_id(
+-                        self.chat_widget.mention_projection(),
+-                        &mut thread.turns,
+-                        &loaded,
+-                        nth_user_message,
+-                        &mut prompt,
+-                    )?;
+-                    Ok((before_turn_id, thread.turns))
++                    let (before_turn_id, first_prompt) =
++                        crate::app_backtrack::backtrack_revert_before_turn_id(
++                            self.chat_widget.mention_projection(),
++                            &mut thread.turns,
++                            &loaded,
++                            nth_user_message,
++                            &mut prompt,
++                        )?;
++                    Ok((before_turn_id, first_prompt, thread.turns))
+                 }.await;
+-                let (before_turn_id, mut retained_turns) = match selection {
++                let (before_turn_id, first_prompt, mut retained_turns) = match selection {
+                     Ok(selection) => selection,
+                     Err(err) => {
+                         self.restore_backtrack_prompt_after_revert_error(prompt, err);
+@@ -1159,7 +1163,7 @@ async fn dispatch_event(
+                 // The existing reset barrier keeps terminal input blocked until then.
+                 self.pending_thread_switch_resets += 1;
+                 self.app_event_tx.send(AppEvent::FinishPromptRevert {
+-                    thread_id, nth_user_message,
++                    thread_id, nth_user_message: first_prompt,
+                 });
+             }
+             AppEvent::FinishPromptRevert { thread_id, nth_user_message } => {
 diff --git a/tui/src/app/side.rs b/tui/src/app/side.rs
-index 25af9e..3bd3ac 100644
+index 4d0128..6b8230 100644
 --- a/tui/src/app/side.rs
 +++ b/tui/src/app/side.rs
 @@ -212,6 +212,20 @@ pub(super) async fn running_side_thread_id(&self) -> Option<ThreadId> {
@@ -66,10 +111,10 @@ index 25af9e..3bd3ac 100644
          if self.zoomed_thread.is_some() && self.zoomed_thread != self.open_pane_focus() {
              self.zoomed_thread = None;
 diff --git a/tui/src/app_backtrack.rs b/tui/src/app_backtrack.rs
-index 3d4722..bf3dac 100644
+index 874cfb..c3ceba 100644
 --- a/tui/src/app_backtrack.rs
 +++ b/tui/src/app_backtrack.rs
-@@ -56,6 +56,8 @@
+@@ -57,6 +57,8 @@
  const NO_PREVIOUS_MESSAGE_TO_EDIT: &str = "No previous message to edit.";
  pub(crate) const SIDE_EDIT_PREVIOUS_UNAVAILABLE_MESSAGE: &str =
      "Editing previous prompts is unavailable in side conversations.";
@@ -78,7 +123,7 @@ index 3d4722..bf3dac 100644
  
  /// Aggregates all backtrack-related state used by the App.
  #[derive(Default)]
-@@ -154,6 +156,43 @@ pub(crate) fn handle_backtrack_esc_key(&mut self, tui: &mut tui::Tui) {
+@@ -165,6 +167,43 @@ pub(crate) fn handle_backtrack_esc_key(&mut self, tui: &mut tui::Tui) {
          }
      }
  
@@ -122,7 +167,7 @@ index 3d4722..bf3dac 100644
      /// Revert the current thread before the selected prompt.
      pub(crate) fn apply_backtrack_selection(&mut self, selection: BacktrackSelection) {
          if self.chat_widget.side_conversation_active() {
-@@ -163,6 +202,11 @@ pub(crate) fn apply_backtrack_selection(&mut self, selection: BacktrackSelection
+@@ -174,6 +213,11 @@ pub(crate) fn apply_backtrack_selection(&mut self, selection: BacktrackSelection
              return;
          }
  
@@ -134,11 +179,132 @@ index 3d4722..bf3dac 100644
          if self.chat_widget.thread_id() != Some(selection.thread_id) {
              return;
          }
+@@ -612,21 +656,23 @@ pub(crate) fn loaded_prompt_boundaries(turns: &[Turn]) -> Vec<(String, Option<St
+         .collect()
+ }
+ 
+-/// Find the persisted turn that contains a selected transcript prompt.
++/// Find the turn to revert for a selected transcript prompt.
+ ///
+ /// Replay hides review prompts and other display-empty inputs, so the selected ordinal must be
+ /// resolved against the same visible projection before restoring its canonical mention bindings.
+ /// On success, retain only the displayed prefix preceding the selected turn.
+ ///
+-/// A turn can contain multiple user messages when it was steered. Only its initial prompt can be
+-/// reopened independently because app-server cannot revert in the middle of a turn.
++/// Reverts are turn-granular because app-server cannot revert in the middle of a turn, so a
++/// selected steer discards its turn's opening prompt too. `prompt` then becomes that opening
++/// prompt, which is the one the trimmed transcript ends with, and the returned ordinal marks
++/// where the displayed trim belongs.
+ pub(crate) fn backtrack_revert_before_turn_id(
+     projection: MentionProjection,
+     turns: &mut Vec<Turn>,
+     loaded: &[(String, Option<String>)],
+     nth_user_message: usize,
+     prompt: &mut UserMessage,
+-) -> Result<String> {
++) -> Result<(String, usize)> {
+     // Items are paged in completion order. A late result can leave multiple turns
+     // partially loaded, so each turn has its own boundary. New live turns follow
+     // the loaded tail and have no clipped items.
+@@ -658,6 +704,10 @@ pub(crate) fn backtrack_revert_before_turn_id(
+     let mut visible_user_messages_seen = 0_usize;
+     let mut review_mode = false;
+     for (turn_index, turn) in turns.iter().enumerate() {
++        // Visible prompts already counted inside this turn. Reverting removes the
++        // whole turn, so its opening prompt is where the transcript trim belongs.
++        let mut visible_prompts_in_turn = 0_usize;
++        let mut turn_opening: Option<UserMessage> = None;
+         let first_item = offsets[turn_index];
+         let hidden_nested_review_turn = turn_index > 0
+             && turns.get(turn_index - 1).is_some_and(|previous| {
+@@ -670,13 +720,6 @@ pub(crate) fn backtrack_revert_before_turn_id(
+                         matches!(&item.payload, ThreadItemPayload::ExitedReviewMode { .. })
+                     })
+             });
+-        // Clipped items affect whether an input is a steer, but were never displayed and
+-        // therefore must not change the transcript's review visibility or prompt ordinals.
+-        let mut user_messages_in_turn = turn
+-            .item_payloads()
+-            .take(first_item)
+-            .filter(|item| matches!(item, ThreadItemPayload::UserMessage { .. }))
+-            .count();
+         for item in &turn.items[first_item..] {
+             let content = match &item.payload {
+                 ThreadItemPayload::EnteredReviewMode { .. } => {
+@@ -690,8 +733,6 @@ pub(crate) fn backtrack_revert_before_turn_id(
+                 ThreadItemPayload::UserMessage { content, .. } => content,
+                 _ => continue,
+             };
+-            let is_steer = user_messages_in_turn > 0;
+-            user_messages_in_turn = user_messages_in_turn.saturating_add(/*rhs*/ 1);
+             if review_mode {
+                 continue;
+             }
+@@ -711,15 +752,32 @@ pub(crate) fn backtrack_revert_before_turn_id(
+             {
+                 continue;
+             }
++            if visible_prompts_in_turn == 0 {
++                let (mention_bindings, text_elements) = recalled_mentions(content);
++                let opening = UserMessage {
++                    text: display.message.clone(),
++                    local_images: display
++                        .local_images
++                        .iter()
++                        .enumerate()
++                        .map(|(index, path)| LocalImageAttachment {
++                            placeholder: local_image_label_text(index + 1),
++                            path: path.clone(),
++                        })
++                        .collect(),
++                    remote_image_urls: display.remote_image_urls.clone(),
++                    text_elements,
++                    mention_bindings,
++                };
++                turn_opening = Some(opening);
++            }
+             if visible_user_messages_seen != nth_user_message {
+                 visible_user_messages_seen =
+                     visible_user_messages_seen.saturating_add(/*rhs*/ 1);
++                visible_prompts_in_turn = visible_prompts_in_turn.saturating_add(/*rhs*/ 1);
+                 continue;
+             }
+ 
+-            if is_steer {
+-                bail!("the selected prompt is a steer and cannot be edited independently");
+-            }
+             if matches!(turn.status, TurnStatus::InProgress) {
+                 bail!("the selected prompt belongs to a turn that is still in progress");
+             }
+@@ -732,14 +790,19 @@ pub(crate) fn backtrack_revert_before_turn_id(
+             {
+                 bail!("the selected transcript prompt no longer matches the persisted thread");
+             }
+-            (prompt.mention_bindings, prompt.text_elements) = recalled_mentions(content);
+-
++            // SANITY: every visible prompt captures this turn's opening before the
++            // ordinal check above, so a resolved selection always has one.
++            let Some(opening) = turn_opening else {
++                bail!("the selected prompt was not found in the persisted thread");
++            };
++            let first_prompt = visible_user_messages_seen.saturating_sub(visible_prompts_in_turn);
+             let before_turn_id = turn.id.clone();
++            *prompt = opening;
+             turns.truncate(turn_index);
+             for (turn, offset) in turns.iter_mut().zip(offsets) {
+                 turn.items.drain(..offset);
+             }
+-            return Ok(before_turn_id);
++            return Ok((before_turn_id, first_prompt));
+         }
+         if turn.status == TurnStatus::Interrupted {
+             review_mode = false;
 diff --git a/tui/src/app_event.rs b/tui/src/app_event.rs
-index 922e48..c8b535 100644
+index a68db0..e95a36 100644
 --- a/tui/src/app_event.rs
 +++ b/tui/src/app_event.rs
-@@ -918,6 +918,13 @@ pub(crate) enum AppEvent {
+@@ -901,6 +901,13 @@ pub(crate) enum AppEvent {
          name: Option<String>,
      },
  
@@ -264,7 +430,7 @@ index b2459b..b9e64b 100644
                  self.side_chat_prompt(id, SortDirection::Asc)
                      .await
 diff --git a/tui/src/chatwidget/slash_dispatch.rs b/tui/src/chatwidget/slash_dispatch.rs
-index e6ae60..2658e1 100644
+index f23c37..fa22dc 100644
 --- a/tui/src/chatwidget/slash_dispatch.rs
 +++ b/tui/src/chatwidget/slash_dispatch.rs
 @@ -7,6 +7,7 @@
@@ -275,7 +441,7 @@ index e6ae60..2658e1 100644
  use crate::app_event::ManagedWorktreeMode;
  use crate::app_event::ThreadGoalSetMode;
  use crate::bottom_pane::prompt_args::parse_slash_name;
-@@ -375,6 +376,41 @@ fn dispatch_command_from_source(
+@@ -392,6 +393,41 @@ fn dispatch_command_from_source(
              SlashCommand::Fork => {
                  self.show_session_checkout_picker(ManagedWorktreeMode::Fork, /*name*/ None);
              }
@@ -317,7 +483,7 @@ index e6ae60..2658e1 100644
              SlashCommand::Worktree => {
                  self.show_managed_worktree_picker();
              }
-@@ -1405,6 +1441,7 @@ fn queued_command_drain_result(&self, cmd: SlashCommand) -> QueueDrain {
+@@ -1464,6 +1500,7 @@ fn queued_command_drain_result(&self, cmd: SlashCommand) -> QueueDrain {
              | SlashCommand::Clear
              | SlashCommand::Resume
              | SlashCommand::Fork
@@ -326,7 +492,7 @@ index e6ae60..2658e1 100644
              | SlashCommand::Compact
              | SlashCommand::Review
 diff --git a/tui/src/slash_command.rs b/tui/src/slash_command.rs
-index 239a12..48587a 100644
+index 5abfb9a..5b9f54 100644
 --- a/tui/src/slash_command.rs
 +++ b/tui/src/slash_command.rs
 @@ -35,6 +35,7 @@ pub enum SlashCommand {
@@ -337,7 +503,7 @@ index 239a12..48587a 100644
      Worktree,
      App,
      Init,
-@@ -107,6 +108,7 @@ pub fn description(self) -> &'static str {
+@@ -109,6 +110,7 @@ pub fn description(self) -> &'static str {
              SlashCommand::Delete => "permanently delete this session",
              SlashCommand::Clear => "clear the terminal and start a new chat",
              SlashCommand::Fork => "fork the current chat",
@@ -345,15 +511,15 @@ index 239a12..48587a 100644
              SlashCommand::Worktree => "start or continue a conversation in a new worktree",
              SlashCommand::App => "continue this session in the Desktop app",
              SlashCommand::Quit | SlashCommand::Exit => "exit Codex",
-@@ -208,6 +210,7 @@ pub fn available_in_side_conversation(self) -> bool {
+@@ -212,6 +214,7 @@ pub fn available_in_side_conversation(self) -> bool {
          matches!(
              self,
              SlashCommand::Copy
 +                | SlashCommand::Rewind
                  | SlashCommand::Archive
+                 | SlashCommand::Dot
                  | SlashCommand::Agents
-                 | SlashCommand::Export
-@@ -267,6 +270,7 @@ pub fn available_during_task(self) -> bool {
+@@ -273,6 +276,7 @@ pub fn available_during_task(self) -> bool {
              SlashCommand::New
              | SlashCommand::Delete
              | SlashCommand::Fork

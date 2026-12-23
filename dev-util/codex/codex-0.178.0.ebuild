@@ -102,7 +102,7 @@ PATCHES=(
 	"${FILESDIR}"/${PN}-0.171-Don-t-persist-per-project-trust-setting.patch
 	"${FILESDIR}"/${PN}-0.178-Open-resume-picker-instead-of-agent-command-center.patch
 	"${FILESDIR}"/${PN}-0.171-Always-open-the-permission-profiles-picker.patch
-	"${FILESDIR}"/${PN}-0.175-tui-Add-support-for-rewinding-the-last-turn.patch
+	"${FILESDIR}"/${PN}-0.178-tui-Add-support-for-rewinding-the-last-turn.patch
 	"${FILESDIR}"/${PN}-0.174-tui-Make-the-process-cwd-follow-cd-and-cd.patch
 	"${FILESDIR}"/${PN}-0.174-Stop-treating-forced-rm-commands-as-dangerous.patch
 	"${FILESDIR}"/${PN}-0.175-tui-Add-support-for-deleting-a-side-conversation.patch
