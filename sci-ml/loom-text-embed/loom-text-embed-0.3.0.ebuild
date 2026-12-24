@@ -46,11 +46,15 @@ SRC_URI="
 	https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.357.0.tar.gz -> e87dce08116151f6b6d7de6b6faf41498e87e6cf848ff16fa3bd5402190ad4a3-vulkan-sdk-1.4.357.0.tar.gz
 	https://github.com/iree-org/hsa-runtime-headers/archive/4285513114a70f7cf4830c89279c8cfa57b901bb.tar.gz -> a906b35e77b9cee074995d144cf7718a0069eba08ba7bc741ee7576950fde923-4285513114a70f7cf4830c89279c8cfa57b901bb.tar.gz
 	https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2026_03_05.zip -> 1f17587abc9d0d355cf6f65bdba7496838b4e8313922769199689615c434965c-AMD_GPU_MR_ISA_XML_2026_03_05.zip
-	https://raw.githubusercontent.com/gufo-org/gufo/v0.44.0/src/models/loom/embed/loom_text_embed.c -> ${PN}-loom_text_embed.c
-	https://raw.githubusercontent.com/gufo-org/gufo/v0.44.0/src/models/loom/embed/loom_text_embed.h -> ${PN}-loom_text_embed.h
-	https://raw.githubusercontent.com/gufo-org/gufo/v0.44.0/src/models/loom/embed/loom_text_embed.cmake -> ${PN}-loom_text_embed.cmake
-	https://raw.githubusercontent.com/gufo-org/gufo/v0.44.0/src/models/loom/embed/exports.map -> ${PN}-exports.map
-	https://raw.githubusercontent.com/gufo-org/gufo/v0.44.0/src/models/loom/embed/exports.def -> ${PN}-exports.def
+	https://raw.githubusercontent.com/gufo-org/gufo/v0.45.0/src/models/loom/embed/loom_text_embed.c -> ${PN}-loom_text_embed.c
+	https://raw.githubusercontent.com/gufo-org/gufo/v0.45.0/src/models/loom/embed/loom_text_embed.h -> ${PN}-loom_text_embed.h
+	https://raw.githubusercontent.com/gufo-org/gufo/v0.45.0/src/models/loom/embed/loom_text_embed.cmake -> ${PN}-loom_text_embed.cmake
+	https://raw.githubusercontent.com/gufo-org/gufo/v0.45.0/src/models/loom/embed/exports.map -> ${PN}-exports.map
+	https://raw.githubusercontent.com/gufo-org/gufo/v0.45.0/src/models/loom/embed/exports.def -> ${PN}-exports.def
+	https://raw.githubusercontent.com/gufo-org/gufo/v0.45.0/src/models/loom/embed/loom_image_wait.h -> ${PN}-loom_image_wait.h
+	https://raw.githubusercontent.com/gufo-org/gufo/v0.45.0/src/models/loom/embed/CMakeLists.txt -> ${PN}-CMakeLists.txt
+	https://raw.githubusercontent.com/gufo-org/gufo/v0.45.0/src/models/loom/upstream/loom_upstream.cmake -> ${PN}-loom_upstream.cmake
+	https://raw.githubusercontent.com/gufo-org/gufo/v0.45.0/src/models/loom/upstream/export_upstream.py -> ${PN}-export_upstream.py
 "
 
 LICENSE="Apache-2.0-with-LLVM-exceptions MIT"
@@ -88,16 +92,19 @@ pkg_setup() {
 src_unpack() {
 	unpack "${P}.tar.gz"
 
-	mkdir -p "${WORKDIR}/embed" || die
+	mkdir -p "${WORKDIR}/embed/upstream" || die
 	local file
 	for file in \
 		loom_text_embed.c loom_text_embed.h loom_text_embed.cmake \
-		exports.map exports.def
+		exports.map exports.def loom_image_wait.h CMakeLists.txt
 	do
 		cp "${DISTDIR}/${PN}-${file}" "${WORKDIR}/embed/${file}" || die
 	done
+	cp "${DISTDIR}/${PN}-loom_upstream.cmake" \
+		"${WORKDIR}/embed/upstream/loom_upstream.cmake" || die
+	cp "${DISTDIR}/${PN}-export_upstream.py" \
+		"${WORKDIR}/embed/upstream/export_upstream.py" || die
 }
-
 src_prepare() {
 	"${PYTHON}" "${FILESDIR}/hrx-deps.py" rewrite "${S}" "${DISTDIR}" || die
 	cmake_src_prepare
@@ -130,7 +137,7 @@ src_configure() {
 		-DLIBHRX_BUILD=OFF
 		-DLOOM_BUILD=ON
 		-DLOOM_IMPORT_CXX=ON
-		-DIREE_CMAKE_TRY_FILE="${WORKDIR}/embed/loom_text_embed.cmake"
+		-DIREE_CMAKE_TRY_FILE="${WORKDIR}/embed/upstream/loom_upstream.cmake"
 		-DIREE_HAL_DRIVER_TASK=ON
 		-DIREE_HAL_DRIVER_AMD_GPU=ON
 		-DIREE_HAL_DRIVER_AMD_XDNA=OFF
@@ -152,14 +159,24 @@ src_configure() {
 }
 
 src_compile() {
-	cmake_build loom_text_embed
-}
+	cmake --build "${BUILD_DIR}" --target loom_upstream -- -d keeprsp || die
+	"${PYTHON}" "${WORKDIR}/embed/upstream/export_upstream.py" \
+		"${S}" "${BUILD_DIR}" "${WORKDIR}/upstream" "${_HRX_REV}" || die
 
+	local llvm_prefix
+	llvm_prefix=$(get_llvm_prefix) || die
+	cmake -S "${WORKDIR}/embed" -B "${WORKDIR}/embed-build" -G Ninja \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_C_COMPILER="${llvm_prefix}/bin/clang" \
+		-DCMAKE_CXX_COMPILER="${llvm_prefix}/bin/clang++" \
+		-DLOOM_UPSTREAM="${WORKDIR}/upstream" || die
+	cmake --build "${WORKDIR}/embed-build" --target loom_text_embed || die
+}
 src_install() {
 	local libdir="usr/$(get_libdir)"
 
 	exeinto "/${libdir}"
-	doexe "${BUILD_DIR}/libloom_text_embed.so"
+	doexe "${WORKDIR}/embed-build/libloom_text_embed.so"
 
 	insinto /usr/include
 	doins "${WORKDIR}/embed/loom_text_embed.h"
