@@ -1,0 +1,20 @@
+--- a/src/models/loom/runtime.cmake
++++ b/src/models/loom/runtime.cmake
+@@ -150,6 +150,9 @@
+     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GUFO_LOOM_LIBRARY}" "${CMAKE_BINARY_DIR}"
+     VERBATIM)
+ endif()
++# An external pkg-config runtime is owned by loom-text-embed.
++# Do not install a second copy into the Gufo private libdir.
++if(NOT GUFO_LOOM_PC_FOUND)
+ install(FILES "${GUFO_LOOM_LIBRARY}" DESTINATION ${_gufo_loom_destination})
+ if(NOT WIN32)
+   # The Release library has no debug info but a full symbol table (about
+@@ -164,6 +167,7 @@
+     execute_process(COMMAND \"${CMAKE_STRIP}\" --strip-all \"\${_gufo_loom_installed}\"
+       COMMAND_ERROR_IS_FATAL ANY)")
+ endif()
++endif()
+ if(GUFO_LOOM_PC_FOUND)
+   set(_gufo_loom_license "${GUFO_LOOM_PC_PREFIX}/share/licenses/loom-runtime/LICENSE")
+ else()

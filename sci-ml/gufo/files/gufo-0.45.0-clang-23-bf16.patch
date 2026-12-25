@@ -1,0 +1,11 @@
+--- a/src/models/minimax_h3/attention.hip
++++ b/src/models/minimax_h3/attention.hip
+@@ -16,7 +16,7 @@
+ 
+ // Adds two packed weights to a sum.
+ __device__ __forceinline__ float AddWeights(float sum, unsigned weights) {
+-  using Pair = __attribute__((ext_vector_type(2))) __bf16;
++  using Pair = __attribute__((ext_vector_type(2))) short;
+   return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(Pair, weights),
+                                          __builtin_bit_cast(Pair, 0x3f803f80U),
+                                          sum, false);
